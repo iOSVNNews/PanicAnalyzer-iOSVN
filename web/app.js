@@ -1370,10 +1370,10 @@ function renderIncidentList() {
     const rec = g.latestRecord;
 
     html += `
-      <button type="button" class="incident-card ${g.severity}" aria-haspopup="dialog" onclick="openDetailModal(${incidentGroups.indexOf(g)})">
+      <button type="button" class="incident-card ${escapeHtml(g.severity)}" aria-haspopup="dialog" onclick="openDetailModal(${incidentGroups.indexOf(g)})">
         <span class="incident-card-header">
-          <span class="incident-level">${t('sev.' + g.severity)}</span>
-          <span class="freq-badge">${freqText}</span>
+          <span class="incident-level">${escapeHtml(t('sev.' + g.severity))}</span>
+          <span class="freq-badge">${escapeHtml(freqText)}</span>
         </span>
         <span class="incident-title">
           <span>${escapeHtml(g.title)}</span>
@@ -1389,7 +1389,7 @@ function renderIncidentList() {
         <span class="meta-row">
           <span class="meta-item">${escapeHtml(rec.product || "iPhone")}</span>
           <span class="meta-item">${escapeHtml(rec.build || rec.osVersion || "iOS 15+")}</span>
-          <span class="confidence-badge ${confClass}">${t('card.confidence', { c: confLabel(g.confidence) })}</span>
+          <span class="confidence-badge ${confClass}">${escapeHtml(t('card.confidence', { c: confLabel(g.confidence) }))}</span>
         </span>
       </button>
     `;
@@ -1426,15 +1426,15 @@ function openDetailModal(index) {
     const ev0 = rec.i2cEvents[0];
     const devRow = ev0.deviceName
       ? `<b>${t('d.device')}</b> <span style="color:var(--accent);font-weight:700;">${escapeHtml(ev0.deviceName)}</span><br>` : '';
-    const addrRow = ev0.address ? `<b>${t('d.addr')}</b> ${ev0.address}<br>` : '';
+    const addrRow = ev0.address ? `<b>${t('d.addr')}</b> ${escapeHtml(String(ev0.address ?? ''))}<br>` : '';
     i2cHtml = `
       <div class="detail-section">
         <div class="detail-label">${t('d.i2cTitle')}</div>
         <div class="detail-text">
-          <b>Bus:</b> ${ev0.bus}<br>
+          <b>Bus:</b> ${escapeHtml(String(ev0.bus ?? ''))}<br>
           ${devRow}${addrRow}
-          <b>${t('d.errType')}</b> ${ev0.error}<br>
-          <b>${t('d.controller')}</b> ${ev0.controller}
+          <b>${t('d.errType')}</b> ${escapeHtml(String(ev0.error ?? ''))}<br>
+          <b>${t('d.controller')}</b> ${escapeHtml(String(ev0.controller ?? ''))}
         </div>
       </div>
     `;
@@ -1468,7 +1468,7 @@ function openDetailModal(index) {
       <div class="detail-section">
         <div class="detail-label">${t('d.sensorTitle')}</div>
         <div class="detail-text">
-          <b>${t('d.sensorCode')}</b> <span style="color:var(--sev-critical); font-weight:700;">${rec.missingSensors.join(', ')}</span>
+          <b>${t('d.sensorCode')}</b> <span style="color:var(--sev-critical); font-weight:700;">${escapeHtml(rec.missingSensors.join(', '))}</span>
         </div>
       </div>
     `;
@@ -1504,14 +1504,14 @@ function openDetailModal(index) {
           <b>${t('d.model')}</b> ${escapeHtml(rec.product)}<br>
           <b>${t('d.os')}</b> ${escapeHtml(rec.osVersion || rec.build || "iOS")}<br>
           <b>${t('d.repeat')}</b> ${t('d.repeatVal', { n: g.count, w: g.windowCount, h: g.windowHours })}<br>
-          <b>${t('d.score')}</b> ${g.score}<br>
-          <b>${t('d.conf')}</b> ${confLabel(g.confidence)}
+          <b>${t('d.score')}</b> ${escapeHtml(String(g.score ?? ''))}<br>
+          <b>${t('d.conf')}</b> ${escapeHtml(confLabel(g.confidence))}
         </div>
       </div>
 
       <div class="detail-section">
         <div class="detail-label">${t('d.raw')}</div>
-        <div class="raw-log-block">${escapeHtml(rec.panicString || rec.rawText.substring(0, 1200))}</div>
+        <div class="raw-log-block">${escapeHtml(rec.panicString || (rec.rawText || '').substring(0, 1200))}</div>
       </div>
     `;
   }
