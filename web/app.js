@@ -1316,6 +1316,14 @@ function renderIncidentList() {
   const countBadge = document.getElementById('resultsCountBadge');
   if (!container) return;
 
+  const hasResults = incidentGroups.length > 0;
+  document.getElementById('panicTab')?.classList.toggle('has-incidents', hasResults);
+  if (!hasResults) {
+    container.replaceChildren();
+    if (countBadge) countBadge.innerText = t('results.count', { n: 0 });
+    return;
+  }
+
   let filtered = incidentGroups.filter(g => {
     // Filter by severity chip
     if (currentFilter === 'critical' && g.severity !== 'critical') return false;
@@ -1347,8 +1355,9 @@ function renderIncidentList() {
           <circle cx="12" cy="12" r="10"/>
           <line x1="8" y1="12" x2="16" y2="12"/>
         </svg>
-        <h4>${t('empty.noMatch')}</h4>
+        <h3>${t('empty.noMatch')}</h3>
         <p>${t('empty.noMatchHint')}</p>
+        <button type="button" class="reset-filters" onclick="clearSearch(true)">${t('search.reset')}</button>
       </div>
     `;
     return;
@@ -1361,30 +1370,28 @@ function renderIncidentList() {
     const rec = g.latestRecord;
 
     html += `
-      <div class="incident-card ${g.severity}" onclick="openDetailModal(${incidentGroups.indexOf(g)})">
-        <div class="incident-card-header">
-          <div class="incident-title">${escapeHtml(g.title)}</div>
+      <button type="button" class="incident-card ${g.severity}" aria-haspopup="dialog" onclick="openDetailModal(${incidentGroups.indexOf(g)})">
+        <span class="incident-card-header">
+          <span class="incident-level">${t('sev.' + g.severity)}</span>
           <span class="freq-badge">${freqText}</span>
-        </div>
-
-        <div class="suspect-line">
-          <span>${t('card.suspect')}</span>
-          <span class="suspect-highlight">${escapeHtml(g.suspectedComponent)}</span>
-        </div>
-        ${rec.appCrash ? `<div class="suspect-line"><span>${t('crash.reason')}</span><span>${escapeHtml(crashReason(rec.appCrash) || '—')}</span></div>` : ''}
-
-        <div class="time-line">
+        </span>
+        <span class="incident-title">
+          <span>${escapeHtml(g.title)}</span>
+          <svg width="18" height="18" viewBox="0 0 20 20" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" aria-hidden="true"><path d="m7 4 6 6-6 6"/></svg>
+        </span>
+        <span class="suspect-line">${t('card.suspect')} <strong>${escapeHtml(g.suspectedComponent)}</strong></span>
+        ${rec.appCrash ? `<span class="suspect-line">${t('crash.reason')} ${escapeHtml(crashReason(rec.appCrash) || '—')}</span>` : ''}
+        <span class="time-line">
           <span>${t('card.latest')}</span>
           <b>${formatLogTime(rec.timestampMs)}</b>
           ${rec.timestampMs ? `<span class="time-ago">${formatAgo(rec.timestampMs)}</span>` : ''}
-        </div>
-
-        <div class="meta-row">
+        </span>
+        <span class="meta-row">
           <span class="meta-item">${escapeHtml(rec.product || "iPhone")}</span>
           <span class="meta-item">${escapeHtml(rec.build || rec.osVersion || "iOS 15+")}</span>
           <span class="confidence-badge ${confClass}">${t('card.confidence', { c: confLabel(g.confidence) })}</span>
-        </div>
-      </div>
+        </span>
+      </button>
     `;
   });
 
@@ -1395,6 +1402,7 @@ function renderIncidentList() {
 // 5. Detail Modal & Sanitize Export
 // ---------------------------------------------------------------------------
 let selectedGroupIndex = null;
+let detailOpener = null;
 
 function openDetailModal(index) {
   selectedGroupIndex = index;
@@ -1468,6 +1476,7 @@ function openDetailModal(index) {
 
   if (body) {
     body.innerHTML = `
+      <p class="diagnostic-note">${t('d.caution')}</p>
       <div class="detail-section">
         <div class="detail-label">${t('d.suspect')}</div>
         <div class="detail-text" style="font-size:15px; font-weight:600; color:#fff;">
@@ -1510,7 +1519,12 @@ function openDetailModal(index) {
   const adminBtn = document.getElementById('adminBtn');
   if (adminBtn) adminBtn.style.display = '';
 
-  if (modal) modal.classList.add('open');
+  if (modal) {
+    if (!modal.classList.contains('open')) detailOpener = document.activeElement;
+    modal.classList.add('open');
+    if (body) body.scrollTop = 0;
+    modal.querySelector('.modal-close-btn')?.focus({ preventScroll: true });
+  }
 }
 
 function appCrashHtml(crash) {
@@ -1535,6 +1549,8 @@ function appCrashHtml(crash) {
 function closeDetailModal() {
   const modal = document.getElementById('detailModal');
   if (modal) modal.classList.remove('open');
+  if (detailOpener?.isConnected) detailOpener.focus({ preventScroll: true });
+  detailOpener = null;
 }
 
 function closeModalOnOverlay(e) {
@@ -1688,23 +1704,26 @@ window.onNativePairingStatus = function(status) {
 };
 
 
-function handleNativeFileSelect(event) {
-  const files = event.target.files;
-  if (!files || files.length === 0) return;
+async function handleNativeFileSelect(event) {
+  const files = Array.from(event.target.files || []);
+  if (!files.length) return;
+  event.target.value = ''; // Allow choosing the same file after a failed read.
+  const status = document.getElementById('fileReadStatus');
+  if (status) status.innerText = t('file.reading');
 
-  const readPromises = Array.from(files).map(file => {
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = (e) => resolve({ name: file.name, content: e.target.result });
-      reader.readAsText(file);
-    });
-  });
-
-  Promise.all(readPromises).then(results => {
-    updateScanStatus(t('s.imported', { n: results.length }), false);
-    setPartsScanState('idle');
-    parseAndIngestLogs(results);
-  });
+  const reads = await Promise.all(files.map(file => new Promise(resolve => {
+    const reader = new FileReader();
+    reader.onload = e => resolve({ name: file.name, content: e.target.result });
+    reader.onerror = reader.onabort = () => resolve(null);
+    try { reader.readAsText(file); } catch (_) { resolve(null); }
+  })));
+  const results = reads.filter(Boolean);
+  const failures = files.length - results.length;
+  if (status) status.innerText = failures ? t('file.failed', { n: failures }) : '';
+  if (!results.length) return;
+  updateScanStatus(t('file.read', { n: results.length }), false);
+  setPartsScanState('idle');
+  parseAndIngestLogs(results);
 }
 
 // ---------------------------------------------------------------------------
@@ -1712,15 +1731,17 @@ function handleNativeFileSelect(event) {
 // ---------------------------------------------------------------------------
 function setChipFilter(type) {
   currentFilter = type;
-  document.querySelectorAll('.filter-chip').forEach(btn => {
-    if (btn.dataset.filter === type) btn.classList.add('active');
-    else btn.classList.remove('active');
+  document.querySelectorAll('.filter-chip, #healthOverview [data-severity]').forEach(btn => {
+    const selected = (btn.dataset.filter || btn.dataset.severity) === type;
+    btn.classList.toggle('active', selected);
+    btn.setAttribute('aria-pressed', String(selected));
   });
   renderIncidentList();
 }
 
 function filterBySeverity(type) {
   setChipFilter(type);
+  document.getElementById('logFilters')?.scrollIntoView({ block: 'start' });
 }
 
 function handleSearch(e) {
@@ -1730,12 +1751,18 @@ function handleSearch(e) {
   renderIncidentList();
 }
 
-function clearSearch() {
+function clearSearch(resetFilter = false) {
   const input = document.getElementById('searchInput');
   if (input) input.value = '';
   currentSearchQuery = '';
   document.getElementById('btnClearSearch').style.display = 'none';
-  renderIncidentList();
+  if (resetFilter) {
+    setChipFilter('all');
+    document.querySelector('.filter-chip[data-filter="all"]')?.focus();
+  } else {
+    renderIncidentList();
+    input?.focus();
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -31,31 +31,42 @@
   <main class="main-container">
     <div class="update-banner" id="updateBanner" onclick="openAppUpdate()" style="display:none"></div>
     <section class="tab-panel" id="panicTab" role="tabpanel" aria-labelledby="tabPanic">
+    <div class="local-import">
+      <button type="button" id="btnImportFile" class="file-action" onclick="triggerFilePicker()">
+        <svg class="file-icon" viewBox="0 0 24 24" width="26" height="26" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" fill="none" aria-hidden="true">
+          <path d="M3 8V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8Zm0 1h18M12 12v5m-2.5-2.5h5"/>
+        </svg>
+        <span class="file-caption">
+          <strong data-i18n="btn.pickFile">Chọn tệp nhật ký</strong>
+          <span class="file-types">.ips · .crash · .panic · .txt · .synced</span>
+        </span>
+        <svg width="20" height="20" viewBox="0 0 20 20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 4 6 6-6 6"/></svg>
+      </button>
+      <p id="fileReadStatus" role="status" aria-live="polite" aria-atomic="true"></p>
+    </div>
+
     <section class="card health-card" id="healthOverview">
       <div class="health-header">
         <div class="health-title-wrap">
           <span class="pulse-dot" id="statusPulse"></span>
-          <h2 class="card-title" data-i18n="health.title">TÌNH TRẠNG THIẾT BỊ</h2>
+          <h2 class="card-title" data-i18n="health.title">Tổng quan nhật ký</h2>
         </div>
         <span class="device-model-badge" id="detectedModelBadge" data-i18n="health.autoModel">iPhone (Tự phát hiện)</span>
       </div>
 
       <div class="stats-grid">
-        <div class="stat-box critical" onclick="filterBySeverity('critical')">
-          <div class="stat-number" id="statCriticalCount">0</div>
-          <div class="stat-label" data-i18n="stat.critical">Lỗi cần quan tâm</div>
-          <div class="stat-sub">SMC, I2C, NVMe, BB</div>
-        </div>
-        <div class="stat-box warning" onclick="filterBySeverity('warning')">
-          <div class="stat-number" id="statWarningCount">0</div>
-          <div class="stat-label" data-i18n="stat.warning">Cần theo dõi</div>
-          <div class="stat-sub">Watchdog, Thermal</div>
-        </div>
-        <div class="stat-box normal" onclick="filterBySeverity('normal')">
-          <div class="stat-number" id="statNormalCount">0</div>
-          <div class="stat-label" data-i18n="stat.normal">Có thể bỏ qua</div>
-          <div class="stat-sub" data-i18n="stat.normalSub">Jetsam, Crash lẻ</div>
-        </div>
+        <button type="button" class="stat-box critical" data-severity="critical" aria-controls="incidentList" aria-pressed="false" onclick="filterBySeverity('critical')">
+          <span class="stat-number" id="statCriticalCount">0</span>
+          <span class="stat-label" data-i18n="stat.critical">Cần chú ý</span>
+        </button>
+        <button type="button" class="stat-box warning" data-severity="warning" aria-controls="incidentList" aria-pressed="false" onclick="filterBySeverity('warning')">
+          <span class="stat-number" id="statWarningCount">0</span>
+          <span class="stat-label" data-i18n="stat.warning">Theo dõi</span>
+        </button>
+        <button type="button" class="stat-box normal" data-severity="normal" aria-controls="incidentList" aria-pressed="false" onclick="filterBySeverity('normal')">
+          <span class="stat-number" id="statNormalCount">0</span>
+          <span class="stat-label" data-i18n="stat.normal">Ưu tiên thấp</span>
+        </button>
       </div>
 
       <div class="scan-status-bar" id="scanStatusBar">
@@ -75,16 +86,6 @@
         <span data-i18n="btn.autoScan">Tự động quét Log hệ thống</span>
       </button>
       
-      <button class="action-btn secondary" id="btnImportFile" onclick="triggerFilePicker()">
-        <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none">
-          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-          <polyline points="14 2 14 8 20 8"/>
-          <line x1="12" y1="18" x2="12" y2="12"/>
-          <line x1="9" y1="15" x2="15" y2="15"/>
-        </svg>
-        <span data-i18n="btn.pickFile">Chọn file .ips / .crash</span>
-      </button>
-
       <button class="action-btn secondary" id="btnPairing" onclick="triggerPairingImport()">
         <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none">
           <rect x="3" y="11" width="18" height="10" rx="2"/>
@@ -118,45 +119,42 @@
 
     <input type="file" id="nativeFileInput" multiple accept=".ips,.crash,.panic,.txt,.synced" style="display:none" onchange="handleNativeFileSelect(event)">
 
-    <section class="filter-section">
+    <section class="filter-section" id="logFilters">
       <div class="search-input-wrap">
         <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" class="search-icon">
           <circle cx="11" cy="11" r="8"/>
           <line x1="21" y1="21" x2="16.65" y2="16.65"/>
         </svg>
-        <input type="text" id="searchInput" placeholder="Tìm mã lỗi, cảm biến, I2C, NVMe..." data-i18n-placeholder="search.placeholder" oninput="handleSearch(event)">
-        <button class="clear-search-btn" id="btnClearSearch" onclick="clearSearch()" style="display:none">&times;</button>
+        <label for="searchInput" class="visually-hidden" data-i18n="search.label">Tìm trong kết quả</label>
+        <input type="text" inputmode="search" autocorrect="off" spellcheck="false" id="searchInput" placeholder="Tìm mã lỗi, cảm biến, I2C, NVMe..." data-i18n-placeholder="search.placeholder" oninput="handleSearch(event)">
+        <button class="clear-search-btn" id="btnClearSearch" onclick="clearSearch()" style="display:none"><span aria-hidden="true">&times;</span><span class="visually-hidden" data-i18n="search.clear">Xóa tìm kiếm</span></button>
       </div>
 
       <div class="chips-scroll">
-        <button class="filter-chip active" data-filter="all" onclick="setChipFilter('all')" data-i18n="chip.all">Tất cả</button>
-        <button class="filter-chip critical" data-filter="critical" onclick="setChipFilter('critical')" data-i18n="chip.critical">Cần quan tâm</button>
-        <button class="filter-chip warning" data-filter="warning" onclick="setChipFilter('warning')" data-i18n="chip.warning">Cần theo dõi</button>
-        <button class="filter-chip normal" data-filter="normal" onclick="setChipFilter('normal')" data-i18n="chip.normal">Có thể bỏ qua</button>
-        <button class="filter-chip i2c" data-filter="i2c" onclick="setChipFilter('i2c')" data-i18n="chip.i2c">Lỗi I2C</button>
-        <button class="filter-chip smc" data-filter="smc" onclick="setChipFilter('smc')">SMC Sensor</button>
-        <button class="filter-chip" data-filter="panics" onclick="setChipFilter('panics')" data-i18n="chip.panics">Kernel panic</button>
-        <button class="filter-chip" data-filter="apps" onclick="setChipFilter('apps')" data-i18n="chip.apps">Crash app</button>
+        <button class="filter-chip active" data-filter="all" aria-pressed="true" onclick="setChipFilter('all')" data-i18n="chip.all">Tất cả</button>
+        <button class="filter-chip critical" data-filter="critical" aria-pressed="false" onclick="setChipFilter('critical')" data-i18n="chip.critical">Cần quan tâm</button>
+        <button class="filter-chip warning" data-filter="warning" aria-pressed="false" onclick="setChipFilter('warning')" data-i18n="chip.warning">Cần theo dõi</button>
+        <button class="filter-chip normal" data-filter="normal" aria-pressed="false" onclick="setChipFilter('normal')" data-i18n="chip.normal">Ưu tiên thấp</button>
+        <button class="filter-chip i2c" data-filter="i2c" aria-pressed="false" onclick="setChipFilter('i2c')" data-i18n="chip.i2c">Lỗi I2C</button>
+        <button class="filter-chip smc" data-filter="smc" aria-pressed="false" onclick="setChipFilter('smc')">SMC Sensor</button>
+        <button class="filter-chip" data-filter="panics" aria-pressed="false" onclick="setChipFilter('panics')" data-i18n="chip.panics">Kernel panic</button>
+        <button class="filter-chip" data-filter="apps" aria-pressed="false" onclick="setChipFilter('apps')" data-i18n="chip.apps">Crash app</button>
       </div>
     </section>
 
     <section class="results-section">
       <div class="results-header">
-        <h3 class="section-heading" id="resultsHeading" data-i18n="results.heading">DANH SÁCH LỖI ĐÃ PHÂN TÍCH</h3>
-        <span class="results-count-badge" id="resultsCountBadge">0 cụm lỗi</span>
+        <h2 class="section-heading" id="resultsHeading" data-i18n="results.heading">Kết quả phân tích</h2>
+        <span class="results-count-badge" id="resultsCountBadge" role="status" aria-live="polite" aria-atomic="true">0 nhóm</span>
       </div>
-
-      <div class="incident-list" id="incidentList">
-        <div class="empty-state" id="emptyState">
-          <svg viewBox="0 0 24 24" width="48" height="48" stroke="currentColor" stroke-width="1.5" fill="none" class="empty-icon">
-            <circle cx="12" cy="12" r="10"/>
-            <line x1="12" y1="8" x2="12" y2="12"/>
-            <line x1="12" y1="16" x2="12.01" y2="16"/>
-          </svg>
-          <h4 data-i18n="empty.title">Chưa có dữ liệu log</h4>
-          <p data-i18n="empty.body">Mở log trong <b>Dữ liệu phân tích</b> rồi bấm <b>Chia sẻ → PanicAnalyzer</b>. Trên iOS 27, chỉ cần bật LocalDevVPN để app tự ghép đôi và quét CrashReporter.</p>
-        </div>
+      <div class="empty-state" id="emptyState">
+        <svg viewBox="0 0 24 24" width="36" height="36" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" fill="none" class="empty-icon" aria-hidden="true">
+          <path d="M5 3h9l5 5v13H5ZM14 3v5h5M8 12h8m-8 4h5"/>
+        </svg>
+        <h3 data-i18n="empty.title">Chưa có kết quả</h3>
+        <p data-i18n="empty.body">Chọn nhật ký trong ứng dụng <b>Tệp</b>. Bạn cũng có thể mở một nhật ký trong <b>Dữ liệu phân tích</b> rồi chọn <b>Chia sẻ → PanicAnalyzer</b>.</p>
       </div>
+      <div class="incident-list" id="incidentList"></div>
     </section>
     </section>
 
@@ -262,14 +260,14 @@
     </div>
   </nav>
 
-  <div class="modal-overlay" id="detailModal" onclick="closeModalOnOverlay(event)">
+  <div class="modal-overlay" id="detailModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" onclick="closeModalOnOverlay(event)" onkeydown="if (event.key === 'Escape') closeDetailModal()">
     <div class="modal-card">
       <div class="modal-header">
         <div class="modal-title-wrap">
           <span class="badge" id="modalSeverityBadge">NGHIÊM TRỌNG</span>
           <h3 id="modalTitle" data-i18n="modal.details">Chi tiết chẩn đoán</h3>
         </div>
-        <button class="modal-close-btn" onclick="closeDetailModal()">&times;</button>
+        <button class="modal-close-btn" onclick="closeDetailModal()"><span aria-hidden="true">&times;</span><span class="visually-hidden" data-i18n="btn.close">Đóng</span></button>
       </div>
 
       <div class="modal-body" id="modalBody"></div>
