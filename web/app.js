@@ -329,10 +329,11 @@ function updateDetectedModel() {
 function parseTimestamp(raw) {
   if (!raw) return null;
   const s = String(raw).trim();
-  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?\s*([+-]\d{4})?/);
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?/i);
   if (m) {
-    let iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}`;
-    if (m[7]) iso += m[7].slice(0, 3) + ':' + m[7].slice(3);
+    const timezone = (m[4] || '').replace(/^([+-]\d\d)(\d\d)$/, '$1:$2');
+    const fraction = (m[3] || '').slice(0, 4);
+    const iso = m[1] + 'T' + m[2] + fraction + timezone;
     const d = new Date(iso);
     if (!isNaN(d.getTime())) return d.getTime();
   }
@@ -420,25 +421,32 @@ function parseLogContent(rawText, filename = "log.ips") {
     resetCounter: null
   };
 
-  const lines = rawText.split('\n');
-  let head = null, body = null;
-  try { if (lines[0] && lines[0].trim().startsWith('{')) head = JSON.parse(lines[0].trim()); } catch (e) {}
-
-  if (head) {
-    record.bugType    = head.bug_type || record.bugType;
-    record.incidentId = head.incident_id || "";
-    record.osVersion  = head.os_version || "";
-    record.timestampMs = parseTimestamp(head.timestamp);
-    const rest = lines.slice(1).join('\n').trim();
-    if (rest.startsWith('{')) { try { body = JSON.parse(rest); } catch (e) {} }
-  } else {
-    try { body = JSON.parse(rawText.trim()); if (body.bug_type) record.bugType = body.bug_type; } catch (e) {}
+  // Apple IPS reports can have a one-line metadata object and a separate body.
+  // Exported text may also be a single JSON object, compact or indented.
+  const source = rawText.trimStart();
+  const firstBreak = source.indexOf('\n');
+  function objectFrom(text) {
+    if (!text.startsWith('{')) return null;
+    try { return JSON.parse(text); } catch (_) { return null; }
   }
-
+  let head = firstBreak < 0 ? null : objectFrom(source.slice(0, firstBreak));
+  let body;
+  if (head) {
+    const rest = source.slice(firstBreak + 1).trimStart();
+    body = rest ? objectFrom(rest) : head;
+  } else {
+    head = body = objectFrom(source);
+  }
+  if (head) {
+    record.bugType = String(head.bug_type ?? body?.bug_type ?? record.bugType);
+    record.incidentId = head.incident_id || '';
+    record.osVersion = head.os_version || '';
+    record.timestampMs = parseTimestamp(head.timestamp);
+  }
   if (body) {
-    record.product      = body.product || "";
+    record.product      = body.product || body.modelCode || "";
     record.build        = body.build || "";
-    record.panicString  = body.panicString || "";
+    record.panicString  = typeof body.panicString === "string" ? body.panicString : "";
     record.panickedTask = body.panickedTask || "";
     if (!record.timestampMs) record.timestampMs = parseTimestamp(body.timestamp || body.captureTime);
     if (body.procName) record.processName = body.procName;
@@ -458,12 +466,15 @@ function parseLogContent(rawText, filename = "log.ips") {
     record.panicString = crashSummaryText(crash);
   }
 
+  let hasPanicMessage = Boolean(record.panicString);
   if (!record.panicString) {
     const pm = rawText.match(/"panicString"\s*:\s*"([^"]+)"/);
     if (pm) {
+      hasPanicMessage = true;
       record.panicString = pm[1].replace(/\\n/g, '\n').replace(/\\"/g, '"');
     } else {
-      const i = rawText.indexOf("panic(");
+      const i = rawText.search(/panic\(/i);
+      hasPanicMessage = i !== -1;
       record.panicString = i !== -1 ? rawText.substring(i, i + 1500) : rawText.substring(0, 1200);
     }
   }
@@ -488,30 +499,44 @@ function parseLogContent(rawText, filename = "log.ips") {
   // CHỈ khớp luật trong thông điệp panic chính (loại bỏ danh sách kexts vô can phía sau).
   // Quét cả danh sách kexts gây dương tính giả nghiêm trọng vì AppleBaseband, AppleBCMWLAN,
   // AppleSEPManager, AppleMobileDispH nằm trong danh sách kext của MỌI máy.
-  let cleanPanicText = record.panicString || "";
-  const kextListIdx = cleanPanicText.search(/\n(?:\s*com\.apple\.driver|\s*Kernel Extensions in backtrace:|\s*last started kext)/i);
-  if (kextListIdx !== -1) {
-    cleanPanicText = cleanPanicText.slice(0, kextListIdx);
-  }
+  const knownDiagnostic = ['109', '309', '115', '298', '140', '145', '288', '313'].includes(record.bugType);
+  const kernel = !crash && !knownDiagnostic &&
+    (record.bugType === '210' || hasPanicMessage || /panic[-+]/i.test(filename));
+  let cleanPanicText = kernel && body && !hasPanicMessage ? '' : record.panicString;
+  const kextListIdx = cleanPanicText.search(/\n\s*(?:com\.apple\.driver|Kernel Extensions in backtrace:|last started kext|loaded kexts:)/i);
+  if (kextListIdx !== -1) cleanPanicText = cleanPanicText.slice(0, kextListIdx);
 
-  const matchText = crash
-    ? record.panicString
-    : [cleanPanicText, record.panicInitiator, rawText.slice(0, 2048)].join("\n");
-  const text = matchText;
+  // Never append the raw JSON/driver inventory back to isolated panic evidence.
+  const text = crash ? record.panicString
+    : kernel ? [cleanPanicText, record.panicInitiator].join('\n')
+    : [cleanPanicText, record.panicInitiator, rawText.slice(0, 2048)].join('\n');
+  const resource = body?.exception?.type === 'EXC_RESOURCE'
+    ? String(body.exception.subtype || '')
+    : (text.match(/\bEXC_RESOURCE\b[^\r\n]*(?:\r?\nException Subtype:[^\r\n]*)?/i) || [''])[0];
+  const subtype = resource.match(/\b(?:RESOURCE_TYPE_)?(CPU(?:_FATAL)?|WAKEUPS|MEMORY|IO)\b/i)?.[1].toUpperCase();
+
+  const resourceType = {
+    CPU: 'cpu_resource', CPU_FATAL: 'cpu_resource', WAKEUPS: 'resource_wakeups',
+    MEMORY: 'resource_memory', IO: 'disk_writes'
+  }[subtype];
 
   // FileClassifier
   if (crash) {
     record.logType = "app_crash";
-  } else if (record.bugType === "210" || /panic\(/.test(record.panicString) || /panic[-+]/.test(filename)) {
+  } else if (kernel) {
     record.logType = "kernel_panic";
   } else if (record.bugType === "115" || filename.includes("ResetCounter") || /rst wdog/i.test(text)) {
     record.logType = "watchdog";
   } else if (record.bugType === "298" || /JetsamEvent/i.test(filename) || /largestProcess/.test(text)) {
     record.logType = "jetsam";
-  } else if (record.bugType === "140" || /cpu_resource/i.test(filename) || /EXC_RESOURCE.*(?:CPU|WAKEUPS)/i.test(text)) {
+  } else if (resourceType) {
+    record.logType = resourceType;
+  } else if (record.bugType === "140" || /cpu_resource/i.test(filename)) {
     record.logType = "cpu_resource";
   } else if (record.bugType === "145" || /diskwrites/i.test(filename) || /DiskWrites|WRITES_CAUSE/i.test(text)) {
     record.logType = "disk_writes";
+  } else if (resource || body?.exception?.type === 'EXC_RESOURCE') {
+    record.logType = 'resource_unknown';
   } else if (record.bugType === "288" || /stacks-/i.test(filename)) {
     record.logType = "stackshot";
   } else if (record.bugType === "313" || /SiriSearchFeedback/i.test(filename)) {
@@ -526,17 +551,22 @@ function parseLogContent(rawText, filename = "log.ips") {
 
   // Chỉ nhận danh sách phân tách bằng dấu phẩy trên CÙNG một dòng,
   // tránh nuốt nhầm chữ phía sau (vd "Prs0 thermalmonitord").
-  const sm = record.panicString.match(/Missing sensor\(s\):[ \t]*([A-Za-z0-9_]+(?:[ \t]*,[ \t]*[A-Za-z0-9_]+)*)/i);
+  const allowHardwareDetails = !isReportOnly(record.logType);
+  const sm = allowHardwareDetails && cleanPanicText.match(/Missing sensor\(s\):[ \t]*([A-Za-z0-9_]+(?:[ \t]*,[ \t]*[A-Za-z0-9_]+)*)/i);
   if (sm) record.missingSensors = sm[1].split(/[ \t]*,[ \t]*/).filter(Boolean).slice(0, 8);
 
-  record.i2cEvents = extractI2CEvents(text);
+  if (allowHardwareDetails) record.i2cEvents = extractI2CEvents(text);
   // Đọc reset counter / panic count từ header log
   const rcm = rawText.match(/(?:panic count|reset counter|Num recent panics)[:\s]+?(\d+)/i);
   if (rcm) record.resetCounter = parseInt(rcm[1], 10);
 
-  applyRules(record, text);
+  // A type-309 resource report still belongs to its app. Use its subtype for
+  // the explanation without inferring that the process was necessarily killed.
+  const appResource = crash?.exceptionType === 'EXC_RESOURCE';
+  applyRules(record, text, appResource ? (resourceType || 'resource_unknown') : record.logType);
   if (crash) {
-    record.title = t('crash.app.title', { app: crash.name || crash.procName || '?' });
+    const app = crash.name || crash.procName || '?';
+    record.title = appResource ? app + ' · ' + record.title : t('crash.app.title', { app });
     // Luật chung "lỗi app bên thứ ba" không đúng với app của Apple.
     if (crash.firstParty === true && record.ruleId === 'generic-app-crash') {
       record.suspectedComponent = t('crash.app.appleSuspect', { app: crash.name || crash.procName });
@@ -678,7 +708,31 @@ function ruleMatches(text, lower, m) {
   return checked;
 }
 
+function isReportOnly(type) {
+  return ['jetsam', 'cpu_resource', 'disk_writes', 'resource_wakeups', 'resource_memory', 'resource_unknown',
+    'stackshot', 'diagnostic_telemetry', 'app_crash'].includes(type);
+}
+
+// A report type describes an observation, not a confirmed part failure. Use
+// the same explanations with the bundled catalogue and with fallback matches.
+const REPORT_EXPLANATIONS = {
+  'jetsam-memory': { suspectedKey: 'jetsam.event', adviceKey: 'jetsam.advice' },
+  'cpu-resource': { suspectedKey: 'resource.cpu', adviceKey: 'resource.advice' },
+  'disk-writes': { suspectedKey: 'resource.writes', adviceKey: 'resource.advice' },
+  'watchdog-generic': { suspectedKey: 'watchdog.event', adviceKey: 'watchdog.advice' },
+  'generic-app-crash': { suspectedKey: 'app.event', adviceKey: 'app.advice' }
+};
+
 const FALLBACK_RULES = {
+  resource_unknown: { id: 'resource-unknown', family: 'Resource', baseSeverity: 'normal',
+    titleKey: 'resource.unknown', suspectedKey: 'rule.gen.s',
+    adviceKey: 'resource.advice', confidence: 'Thấp' },
+  resource_wakeups: { id: 'resource-wakeups', family: 'Resource', baseSeverity: 'normal',
+    titleKey: 'resource.wakeups', suspectedKey: 'resource.wakeupsCause',
+    adviceKey: 'resource.advice', confidence: 'Trung bình' },
+  resource_memory: { id: 'resource-memory', family: 'Resource', baseSeverity: 'normal',
+    titleKey: 'resource.memory', suspectedKey: 'resource.memoryCause',
+    adviceKey: 'resource.advice', confidence: 'Trung bình' },
   kernel_panic: { id: 'kernel-panic-unknown', family: 'KernelPanic', baseSeverity: 'warning',
     subsystemWeight: 1, escalateAt: 3, windowHours: 48,
     titleKey: 'rule.kp.title', suspectedKey: 'rule.kp.s',
@@ -689,53 +743,29 @@ const FALLBACK_RULES = {
     title: 'Watchdog Timeout - Tiến trình hệ thống treo',
     title_en: 'Watchdog Timeout - System process hung',
     title_zh: '看门狗超时 - 系统进程挂起',
-    suspected: 'Tiến trình hệ thống bị treo, chưa chắc do phần cứng',
-    suspected_en: 'System process hung, not necessarily hardware',
-    suspected_zh: '系统进程挂起，不一定是硬件故障',
     subsystem: 'System Watchdog',
-    advice: 'Hệ thống tự khởi động lại khi một tác vụ không phản hồi. Nếu lặp lại thường xuyên, kiểm tra xung đột phần mềm hoặc bộ nhớ.',
-    advice_en: 'The system restarted because a task did not respond. If frequent, inspect software conflicts or storage.',
-    advice_zh: '当任务无响应时系统自动重启。若频繁出现，请检查软件冲突或存储空间。',
     confidence: 'Trung bình' },
   jetsam: { id: 'jetsam-memory', family: 'Jetsam', baseSeverity: 'normal',
     subsystemWeight: 0, escalateAt: 10, windowHours: 24,
     title: 'Jetsam Event - Giải phóng bộ nhớ RAM',
     title_en: 'Jetsam Event - RAM memory reclaim',
     title_zh: 'Jetsam 事件 - 释放运行内存 (RAM)',
-    suspected: 'Ứng dụng nền vượt ngưỡng RAM',
-    suspected_en: 'Background app exceeded RAM footprint',
-    suspected_zh: '后台应用超出 RAM 限制',
     subsystem: 'Memory Manager (Jetsam)',
-    advice: 'Cơ chế bảo vệ tự động của iOS khi RAM đầy, không phải lỗi phần cứng. Bỏ qua an toàn.',
-    advice_en: 'Automatic iOS protection mechanism when RAM is low, not a hardware issue. Safe to ignore.',
-    advice_zh: 'iOS 内存不足时的自动保护机制，非硬件故障。可放心忽略。',
-    confidence: 'Cao' },
+    confidence: 'Trung bình' },
   cpu_resource: { id: 'cpu-resource', family: 'CPUResource', baseSeverity: 'normal',
     subsystemWeight: 0, escalateAt: 10, windowHours: 24,
     title: 'CPUResource - Ứng dụng dùng CPU vượt ngưỡng',
     title_en: 'CPUResource - High CPU usage by process',
     title_zh: 'CPUResource - 进程 CPU 占用过高',
-    suspected: 'Tiến trình ứng dụng chạy ngầm tiêu tốn tài nguyên CPU',
-    suspected_en: 'Background process consuming CPU resources',
-    suspected_zh: '后台进程消耗过多 CPU 资源',
     subsystem: 'Resource Daemon',
-    advice: 'Báo cáo ghi nhận ứng dụng dùng CPU cao trong thời gian dài. Không phải lỗi phần cứng bo mạch.',
-    advice_en: 'Report logs an app using sustained high CPU. Not a logic board hardware fault.',
-    advice_zh: '记录应用持续占用高 CPU。并非主板硬件故障。',
-    confidence: 'Cao' },
+    confidence: 'Trung bình' },
   disk_writes: { id: 'disk-writes', family: 'DiskWrites', baseSeverity: 'normal',
     subsystemWeight: 0, escalateAt: 10, windowHours: 24,
     title: 'DiskWrites - Ứng dụng ghi đĩa nhiều',
     title_en: 'DiskWrites - High flash storage writes',
     title_zh: 'DiskWrites - 存储写入量过高',
-    suspected: 'Ứng dụng ghi dữ liệu vượt hạn ngạch I/O',
-    suspected_en: 'App exceeded flash write quota',
-    suspected_zh: '应用写入闪存超出配额',
     subsystem: 'Resource Daemon',
-    advice: 'Báo cáo dung lượng ghi flash vượt ngưỡng. Bình thường, không ảnh hưởng phần cứng.',
-    advice_en: 'Report logs storage writes exceeding threshold. Normal behavior, no hardware impact.',
-    advice_zh: '记录存储写入超出阈值。属于正常行为，不影响硬件。',
-    confidence: 'Cao' },
+    confidence: 'Trung bình' },
   stackshot: { id: 'stackshot-report', family: 'Diagnostics', baseSeverity: 'normal',
     subsystemWeight: 0, escalateAt: 10, windowHours: 24,
     title: 'Báo cáo Stackshot / Phản hồi tác vụ',
@@ -782,7 +812,7 @@ const FALLBACK_RULES = {
     confidence: 'Thấp' }
 };
 
-function applyRules(record, text) {
+function applyRules(record, text, reportType = record.logType) {
   const lower = text.toLowerCase();
   const rules = ruleDatabases.panic_rules || [];
   let hit = null;
@@ -791,22 +821,22 @@ function applyRules(record, text) {
   // - Log thông thường (jetsam, cpu_resource, disk_writes, stackshot, diagnostic_telemetry, app_crash)
   //   KHÔNG được khớp các luật lỗi phần cứng bo mạch (DCP, Baseband, I2C, SMC, SEP, Storage).
   // - Kernel panic thật KHÔNG được khớp luật crash giao diện (SpringBoard) hay app crash.
-  const isNonPanicDiagnostic = ['jetsam', 'cpu_resource', 'disk_writes', 'stackshot', 'diagnostic_telemetry', 'app_crash'].includes(record.logType);
+  const isNonPanicDiagnostic = isReportOnly(reportType);
 
   for (const r of rules) {
     if (isNonPanicDiagnostic) {
-      if (record.logType === 'jetsam' && r.id !== 'jetsam-memory') continue;
-      if (record.logType === 'cpu_resource' && r.id !== 'cpu-resource') continue;
-      if (record.logType === 'disk_writes' && r.id !== 'disk-writes') continue;
-      if (record.logType === 'app_crash' && !['panicanalyzer-crash', 'generic-app-crash', 'springboard-crash'].includes(r.id)) continue;
-      if (['stackshot', 'diagnostic_telemetry'].includes(record.logType)) continue;
-    } else if (record.logType === 'kernel_panic') {
+      if (reportType === 'jetsam' && r.id !== 'jetsam-memory') continue;
+      if (reportType === 'cpu_resource' && r.id !== 'cpu-resource') continue;
+      if (reportType === 'disk_writes' && r.id !== 'disk-writes') continue;
+      if (reportType === 'app_crash' && !['panicanalyzer-crash', 'generic-app-crash', 'springboard-crash'].includes(r.id)) continue;
+      if (['stackshot', 'diagnostic_telemetry', 'resource_wakeups', 'resource_memory', 'resource_unknown'].includes(reportType)) continue;
+    } else if (reportType === 'kernel_panic') {
       if (['springboard-crash', 'generic-app-crash', 'cpu-resource', 'disk-writes', 'jetsam-memory'].includes(r.id)) continue;
     }
 
     if (ruleMatches(text, lower, r.match)) { hit = r; break; }
   }
-  if (!hit) hit = FALLBACK_RULES[record.logType] || FALLBACK_RULES.unknown;
+  if (!hit) hit = FALLBACK_RULES[reportType] || FALLBACK_RULES.unknown;
 
   record.rule = hit;
   record.ruleId = hit.id;
@@ -814,9 +844,11 @@ function applyRules(record, text) {
   record.baseSeverity = hit.baseSeverity || 'normal';
   record.severity = record.baseSeverity;
   record.title = hit.titleKey ? t(hit.titleKey) : loc(hit, 'title');
-  record.suspectedComponent = hit.suspectedKey ? t(hit.suspectedKey) : loc(hit, 'suspected');
-  record.repairAdvice = hit.adviceKey ? t(hit.adviceKey) : loc(hit, 'advice');
-  record.confidence = hit.confidence || 'Trung bình';
+  const generic = REPORT_EXPLANATIONS[hit.id];
+  const explanation = generic || hit;
+  record.suspectedComponent = explanation.suspectedKey ? t(explanation.suspectedKey) : loc(hit, 'suspected');
+  record.repairAdvice = explanation.adviceKey ? t(explanation.adviceKey) : loc(hit, 'advice');
+  record.confidence = generic && hit.confidence === 'Cao' ? 'Trung bình' : (hit.confidence || 'Trung bình');
 
   // Làm giàu: cảm biến SMC
   if (record.missingSensors.length) {
@@ -826,8 +858,8 @@ function applyRules(record, text) {
     if (info) {
       record.suspectedComponent = `${info.name} (${loc(info, 'location')})`;
       record.repairAdvice = t('smc.advice', { m: loc(info, 'meaning'), a: loc(info, 'action') });
-      record.confidence = 'Cao';
-      record.modelSpecific = true;
+      // This table is keyed by sensor name, not by iPhone model.
+      record.confidence = 'Trung bình';
     } else {
       record.suspectedComponent = t('smc.suspect', { s: s });
       record.confidence = 'Trung bình';
@@ -896,7 +928,8 @@ function computeSignature(rec) {
     return `I2C::${e.bus}::${e.address || 'noaddr'}::${e.error}`;
   }
   if (rec.logType === 'app_crash') {
-    return `AppCrash::${rec.processName || 'unknown'}::${rec.exceptionType || ''}`;
+    const limit = rec.exceptionType === 'EXC_RESOURCE' ? '::' + rec.ruleId : '';
+    return `AppCrash::${rec.processName || 'unknown'}::${rec.exceptionType || ''}` + limit;
   }
   // Log không phải kernel panic (nhiệt, SpringBoard, watchdog…): phần đầu file
   // chứa id/giờ/đếm riêng từng lần nên không dùng làm chữ ký, gom theo luật.
