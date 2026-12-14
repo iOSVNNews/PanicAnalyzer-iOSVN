@@ -10,13 +10,31 @@ import Network
 /// VPN route works but the port is stale, so the real port is looked up through
 /// the device's own `_remotepairing._tcp` Bonjour advertisement.
 enum LocalVPNConnection {
+    static let loopbackAddress = "127.0.0.1"
     static let defaultAddress = "10.7.0.1"
+    static let fallbackAddresses = ["10.7.0.1", "10.7.1.1"]
+    static let preferredInterfacePrefixes = ["utun", "ipsec", "tap", "ppp"]
     static let defaultPort: UInt16 = 49152
     static let remotePairingServiceType = "_remotepairing._tcp"
     static let discoveryTimeout: TimeInterval = 5
     private static let addressKey = "localVPNDeviceAddress"
     private static let portOverrideKey = "remotePairingPortOverride"
     private static let lastPortKey = "remotePairingLastPort"
+
+    struct TunnelInterface: Equatable {
+        let name: String
+        let address: String
+        let lockdownReachable: Bool
+        let rsdReachable: Bool
+    }
+
+    struct EndpointResolution: Equatable {
+        let address: String
+        let isLoopback: Bool
+        let rsdReachable: Bool
+        let lockdownReachable: Bool
+        let source: String
+    }
 
     struct ConnectionError: LocalizedError {
         let message: String
@@ -27,8 +45,7 @@ enum LocalVPNConnection {
 
     // MARK: - Saved settings
 
-    /// LocalDevVPN's peer address. Fixed: the app no longer has a VPN settings
-    /// screen (the port is found automatically), so old saved values are dropped.
+    /// Preferred endpoint fallback when no loopback proxy or tunnel interface answers.
     static var deviceAddress: String {
         clearLegacySettings()
         return defaultAddress
@@ -74,11 +91,10 @@ enum LocalVPNConnection {
         guard octets.count == 4,
               octets.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0 >= "0" && $0 <= "9" }
                   && UInt8($0) != nil }),
-              let first = UInt8(octets[0]), first > 0, first < 224,
-              first != 127 else {
-            throw ConnectionError(message: Loc.s("Hãy nhập IPv4 ở mục Device IP của LocalDevVPN, không phải Tunnel IP.",
-                                                 "Enter the IPv4 from LocalDevVPN's Device IP field, not the Tunnel IP.",
-                                                 "请输入 LocalDevVPN 中 Device IP 的 IPv4，而不是 Tunnel IP。"))
+              let first = UInt8(octets[0]), first > 0, first < 224 else {
+            throw ConnectionError(message: Loc.s("Hãy nhập IPv4 hợp lệ của loopback (127.0.0.1) hoặc Device IP trong LocalDevVPN.",
+                                                 "Enter a valid IPv4 for loopback (127.0.0.1) or LocalDevVPN's Device IP.",
+                                                 "请输入有效的回环 IPv4（127.0.0.1）或 LocalDevVPN 中的 Device IP。"))
         }
         return octets.map { String(UInt8($0)!) }.joined(separator: ".")
     }
@@ -171,28 +187,141 @@ enum LocalVPNConnection {
     /// is used afterwards.
     static let lockdownPort: UInt16 = 62078
 
+    /// Enumerates active IPv4 tunnel interfaces (`utun*`, `ipsec*`, `tap*`, `ppp*`),
+    /// optionally probing RemotePairing (49152) and lockdownd (62078) reachability.
+    static func detectTunnelInterfaces(
+        probePorts: Bool = false,
+        timeout: TimeInterval = 0.25,
+        probeTCP: (String, UInt16, TimeInterval) -> Int32 = LocalVPNConnection.quickConnect
+    ) -> [TunnelInterface] {
+        var ifaddrPointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPointer) == 0, let firstAddr = ifaddrPointer else {
+            return []
+        }
+        defer { freeifaddrs(firstAddr) }
+
+        var found: [TunnelInterface] = []
+        var seen = Set<String>()
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+
+        while let ifa = cursor {
+            defer { cursor = ifa.pointee.ifa_next }
+            let flags = Int32(ifa.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  let addr = ifa.pointee.ifa_addr,
+                  addr.pointee.sa_family == sa_family_t(AF_INET) else {
+                continue
+            }
+            let name = String(cString: ifa.pointee.ifa_name)
+            guard preferredInterfacePrefixes.contains(where: { name.hasPrefix($0) }) else {
+                continue
+            }
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            guard inet_ntop(AF_INET, &sin, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                continue
+            }
+            let ip = String(cString: buffer)
+            guard !ip.isEmpty, ip != "0.0.0.0", seen.insert("\(name)|\(ip)").inserted else {
+                continue
+            }
+
+            let lockdownOK: Bool
+            let rsdOK: Bool
+            if probePorts {
+                let ld = probeTCP(ip, lockdownPort, timeout)
+                let rp = probeTCP(ip, defaultPort, timeout)
+                lockdownOK = (ld == 0 || ld == ECONNREFUSED)
+                rsdOK = (rp == 0)
+            } else {
+                lockdownOK = false
+                rsdOK = false
+            }
+            found.append(TunnelInterface(name: name, address: ip, lockdownReachable: lockdownOK, rsdReachable: rsdOK))
+        }
+
+        return found.sorted { lhs, rhs in
+            let lhsReachable = lhs.rsdReachable || lhs.lockdownReachable
+            let rhsReachable = rhs.rsdReachable || rhs.lockdownReachable
+            if lhsReachable != rhsReachable { return lhsReachable && !rhsReachable }
+            let lhsRank = preferredInterfacePrefixes.firstIndex(where: { lhs.name.hasPrefix($0) }) ?? 99
+            let rhsRank = preferredInterfacePrefixes.firstIndex(where: { rhs.name.hasPrefix($0) }) ?? 99
+            if lhsRank != rhsRank { return lhsRank < rhsRank }
+            return lhs.address < rhs.address
+        }
+    }
+
+    /// Probes loopback (`127.0.0.1`) first (requiring an actual accepting socket `0`,
+    /// never `ECONNREFUSED`), then active tunnel interfaces, then `10.7.0.1` / `10.7.1.1`.
+    static func resolveEndpoint(
+        preferLoopback: Bool = true,
+        tunnelAddresses: [String]? = nil,
+        timeout: TimeInterval = 0.25,
+        probeTCP: (String, UInt16, TimeInterval) -> Int32 = LocalVPNConnection.quickConnect
+    ) -> EndpointResolution? {
+        if preferLoopback {
+            let rpCode = probeTCP(loopbackAddress, defaultPort, timeout)
+            let ldCode = probeTCP(loopbackAddress, lockdownPort, timeout)
+            let rsdOK = (rpCode == 0)
+            let ldOK = (ldCode == 0)
+            if rsdOK || ldOK {
+                return EndpointResolution(
+                    address: loopbackAddress,
+                    isLoopback: true,
+                    rsdReachable: rsdOK,
+                    lockdownReachable: ldOK,
+                    source: "loopback"
+                )
+            }
+        }
+
+        var candidates: [String] = []
+        var seen = Set<String>([loopbackAddress])
+        let discovered = tunnelAddresses ?? detectTunnelInterfaces(probePorts: false).map(\.address)
+        for address in discovered + fallbackAddresses {
+            if let normalized = try? normalizedAddress(address), seen.insert(normalized).inserted {
+                candidates.append(normalized)
+            }
+        }
+
+        for candidate in candidates {
+            let rpCode = probeTCP(candidate, defaultPort, max(timeout, 0.35))
+            let ldCode = probeTCP(candidate, lockdownPort, max(timeout, 0.35))
+            let rsdOK = (rpCode == 0)
+            let ldOK = (ldCode == 0 || ldCode == ECONNREFUSED)
+            if rsdOK || ldOK {
+                return EndpointResolution(
+                    address: candidate,
+                    isLoopback: false,
+                    rsdReachable: rsdOK,
+                    lockdownReachable: ldOK,
+                    source: discovered.contains(candidate) ? "utun" : "vpn"
+                )
+            }
+        }
+
+        return nil
+    }
+
     /// One reachability check before any pairing route: every route needs
-    /// LocalDevVPN to deliver TCP to the device. An answer on 62078, even a
-    /// refusal, proves the VPN route works; silence means VPN off / not yet
-    /// connected / Local Network denied, which no route can work around.
+    /// loopback or LocalDevVPN to deliver TCP to the device. An answer on 62078,
+    /// even a refusal over VPN, proves the route works; silence means no
+    /// loopback proxy / VPN off / Local Network denied.
     static func checkDeviceReachable(
         address: String,
         probe: (String, UInt16, TimeInterval) throws -> Void = LocalVPNConnection.probe
     ) throws {
         do {
             try probe(address, lockdownPort, 8)
-        } catch let error as ConnectionError where error.refused {
+        } catch let error as ConnectionError where error.refused && address != loopbackAddress {
             return
         } catch {
             throw ConnectionError(message: Loc.s(
-                "Không tới được iPhone qua LocalDevVPN (\(address):\(lockdownPort)). Mở LocalDevVPN, bấm Kết nối tới khi báo "
-                    + "Connected, bật Wi-Fi, cho phép Mạng cục bộ cho PanicAnalyzer (Cài đặt > PanicAnalyzer), rồi quét lại. "
+                "Không tới được iPhone qua loopback (127.0.0.1) hoặc LocalDevVPN (\(address):\(lockdownPort)). Mở LocalDevVPN và bấm Kết nối tới khi báo Connected (hoặc bật proxy loopback), bật Wi-Fi, cho phép Mạng cục bộ cho PanicAnalyzer (Cài đặt > PanicAnalyzer), rồi quét lại. "
                     + "Chi tiết: \(error.localizedDescription)",
-                "Cannot reach the iPhone through LocalDevVPN (\(address):\(lockdownPort)). Open LocalDevVPN, tap Connect until it "
-                    + "says Connected, turn on Wi-Fi, allow Local Network for PanicAnalyzer (Settings > PanicAnalyzer), then scan again. "
+                "Cannot reach the iPhone via loopback (127.0.0.1) or LocalDevVPN (\(address):\(lockdownPort)). Open LocalDevVPN and tap Connect until it says Connected (or start a loopback proxy), turn on Wi-Fi, allow Local Network for PanicAnalyzer (Settings > PanicAnalyzer), then scan again. "
                     + "Details: \(error.localizedDescription)",
-                "无法通过 LocalDevVPN 连接 iPhone（\(address):\(lockdownPort)）。请打开 LocalDevVPN 并连接直到显示 Connected，"
-                    + "打开 Wi-Fi，允许 PanicAnalyzer 使用本地网络（设置 > PanicAnalyzer），然后重新扫描。"
+                "无法通过回环（127.0.0.1）或 LocalDevVPN（\(address):\(lockdownPort)）连接 iPhone。请打开 LocalDevVPN 并连接直到显示 Connected（或启动回环代理），打开 Wi-Fi，允许 PanicAnalyzer 使用本地网络（设置 > PanicAnalyzer），然后重新扫描。"
                     + "详情：\(error.localizedDescription)"))
         }
     }

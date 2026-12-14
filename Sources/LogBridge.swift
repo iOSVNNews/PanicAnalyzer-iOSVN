@@ -68,13 +68,21 @@ final class LogBridge: NSObject {
         var accessibleRoots = 0
         var unreadableLogs = 0
         var found = 0
+        var hotdogGranted = false
     }
 
-    private func readFilesystemLogs() -> FilesystemScan {
+    /// Đọc thẳng log từ hệ thống (JB/TrollStore, hoặc qua hotd0g khi máy hỗ trợ).
+    /// Quét cả thư mục con của CrashReporter (Panics, Retired, DiagnosticLogs…)
+    /// và bỏ trùng theo đường dẫn thật để không đọc lặp giữa /var và /private/var.
+    private func readFilesystemLogs(allowHotdog: Bool = false) -> FilesystemScan {
         let fm = FileManager.default
         var scan = FilesystemScan()
         var seen = Set<String>()
         var totalBytes = 0
+        let useHotdog = allowHotdog && pa_hotdog_available()
+        defer {
+            if scan.hotdogGranted { pa_hotdog_release_all() }
+        }
         // Every log file first (path → name shown, size, date), then read the
         // most useful ones: panics first, then newest (LogOrder).
         var names: [String: String] = [:]
@@ -82,13 +90,23 @@ final class LogBridge: NSObject {
         var dates: [String: Date] = [:]
 
         for root in searchDirs {
-            guard (try? fm.contentsOfDirectory(atPath: root)) != nil else { continue }
+            var scanRoot = root
+            var entries = try? fm.contentsOfDirectory(atPath: scanRoot)
+            if entries == nil, useHotdog {
+                let canonicalRoot = root.hasPrefix("/var/") ? "/private" + root : root
+                if pa_hotdog_supports(canonicalRoot), pa_hotdog_grant_path(canonicalRoot) {
+                    scan.hotdogGranted = true
+                    scanRoot = canonicalRoot
+                    entries = try? fm.contentsOfDirectory(atPath: scanRoot)
+                }
+            }
+            guard entries != nil else { continue }
             scan.accessibleRoots += 1
-            guard let enumerator = fm.enumerator(atPath: root) else { continue }
+            guard let enumerator = fm.enumerator(atPath: scanRoot) else { continue }
             for case let rel as String in enumerator {
                 let name = (rel as NSString).lastPathComponent
                 guard isLogFile(name) else { continue }
-                let path = (root as NSString).appendingPathComponent(rel)
+                let path = (scanRoot as NSString).appendingPathComponent(rel)
                 // Bỏ trùng: /var là symlink của /private/var nên cùng một file.
                 let canonical = (try? URL(fileURLWithPath: path).resourceValues(
                     forKeys: [.canonicalPathKey]))?.canonicalPath ?? path
@@ -110,7 +128,12 @@ final class LogBridge: NSObject {
             if scan.logs.count >= maxFilesystemLogs || totalBytes >= maxFilesystemBytes { break }
             guard let size = sizes[path], size <= maxFileBytes,
                   totalBytes + size <= maxFilesystemBytes else { continue }
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            var fileData = try? Data(contentsOf: URL(fileURLWithPath: path))
+            if fileData == nil, useHotdog, pa_hotdog_supports(path), pa_hotdog_grant_path(path) {
+                scan.hotdogGranted = true
+                fileData = try? Data(contentsOf: URL(fileURLWithPath: path))
+            }
+            guard let data = fileData else {
                 scan.unreadableLogs += 1
                 continue
             }
@@ -469,11 +492,20 @@ final class LogBridge: NSObject {
             // Face ID / Touch ID (mọi bản) và sê-ri gốc SysCfg (bản TrollStore/JB):
             // đọc ngay trên máy, không cần ghép đôi.
             self.deliverHardwareReport(LocalHardware.report(privileged: self.isPrivilegedBuild))
-            // Trên máy JB / TrollStore đọc thẳng file log, không cần ghép đôi.
-            let direct = self.readFilesystemLogs()
+            // Trên máy JB / TrollStore, hoặc non-JB khi hotd0g cấp quyền được,
+            // đọc thẳng file log mà không cần LocalDevVPN hay ghép đôi.
+            let direct = self.readFilesystemLogs(allowHotdog: !self.isPrivilegedBuild)
             if !direct.logs.isEmpty {
                 self.deliver(direct.logs, autoScan: true, source: "filesystem",
                              summary: LogOrder.summary(found: direct.found, read: direct.logs.count,
+                                                       maxFiles: self.maxFilesystemLogs,
+                                                       maxBytes: self.maxFilesystemBytes))
+                return
+            }
+            if !self.isPrivilegedBuild && direct.hotdogGranted && direct.accessibleRoots > 0
+                && !PairingLogService.shared.isConfigured && !PairingLogService.shared.supportsOnDevicePairing {
+                self.deliver([], autoScan: true, source: "filesystem",
+                             summary: LogOrder.summary(found: direct.found, read: 0,
                                                        maxFiles: self.maxFilesystemLogs,
                                                        maxBytes: self.maxFilesystemBytes))
                 return
@@ -500,7 +532,8 @@ final class LogBridge: NSObject {
             }
             let wasConfigured = PairingLogService.shared.isConfigured
             var localNetworkOK = true
-            if wasConfigured {
+            let endpointProbe = wasConfigured ? LocalVPNConnection.resolveEndpoint(preferLoopback: true) : nil
+            if wasConfigured && endpointProbe?.isLoopback != true {
                 self.notifyScanProgress(Loc.s("Đang kiểm tra quyền Mạng cục bộ… Chọn Cho phép nếu iOS hỏi.",
                                               "Checking Local Network permission… Tap Allow if iOS asks.",
                                               "正在检查本地网络权限… 如 iOS 询问请点「允许」。"))

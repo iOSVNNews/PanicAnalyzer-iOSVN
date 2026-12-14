@@ -114,9 +114,69 @@ final class PairingLogService {
     /// Sheet, "Open in…" or the app's Documents folder.
     static func looksLikePairingFile(_ data: Data) -> Bool {
         guard data.count <= 1024 * 1024,
-              let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil))
-                as? [String: Any] else { return false }
+              let dict = decodePairingDictionary(from: data) else { return false }
         return dict["public_key"] is Data || lockdownMarkers.filter { dict[$0] != nil }.count >= 2
+    }
+
+    /// Decodes raw/BOM XML/binary plists, nested `PairRecord` wrappers, or JSON
+    /// pairing exports (including base64-encoded binary fields).
+    static func decodePairingDictionary(from rawData: Data) -> [String: Any]? {
+        var candidates: [Data] = [rawData]
+        let bom: [UInt8] = [0xEF, 0xBB, 0xBF]
+        if rawData.starts(with: bom) {
+            candidates.append(Data(rawData.dropFirst(3)))
+        }
+        if let text = String(data: rawData, encoding: .utf8) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let xmlStart = trimmed.range(of: "<?xml") ?? trimmed.range(of: "<!DOCTYPE") ?? trimmed.range(of: "<plist") {
+                if let sub = String(trimmed[xmlStart.lowerBound...]).data(using: .utf8) {
+                    candidates.append(sub)
+                }
+            } else if let jsonData = trimmed.data(using: .utf8), jsonData != rawData {
+                candidates.append(jsonData)
+            }
+        }
+
+        for candidate in candidates {
+            if let plist = try? PropertyListSerialization.propertyList(from: candidate, options: [], format: nil) as? [String: Any] {
+                return unwrapPairingRecord(plist)
+            }
+            if let json = try? JSONSerialization.jsonObject(with: candidate, options: []) as? [String: Any] {
+                return normalizeJSONPairingDictionary(unwrapPairingRecord(json))
+            }
+        }
+        return nil
+    }
+
+    private static func unwrapPairingRecord(_ dict: [String: Any]) -> [String: Any] {
+        for key in ["PairRecord", "pair_record", "PairingRecord", "pairing_record", "pairing", "PairingFile", "pairing_file", "record"] {
+            if let nested = dict[key] as? [String: Any] {
+                return nested
+            }
+        }
+        if dict.count == 1, let onlyNested = dict.values.first as? [String: Any] {
+            return onlyNested
+        }
+        return dict
+    }
+
+    private static func normalizeJSONPairingDictionary(_ dict: [String: Any]) -> [String: Any] {
+        var out = dict
+        let dataKeys = [
+            "HostCertificate", "HostPrivateKey",
+            "RootCertificate", "RootPrivateKey",
+            "DeviceCertificate", "EscrowBag",
+            "public_key", "private_key", "alt_irk", "remote_unlock_host_key",
+        ]
+        for key in dataKeys {
+            guard let str = dict[key] as? String else { continue }
+            if let raw = Data(base64Encoded: str, options: .ignoreUnknownCharacters), !raw.isEmpty {
+                out[key] = raw
+            } else if let utf8 = str.data(using: .utf8), !utf8.isEmpty {
+                out[key] = utf8
+            }
+        }
+        return out
     }
 
     /// Copies only the credential bytes into Application Support. The file is
@@ -137,9 +197,10 @@ final class PairingLogService {
         guard data.count <= 1024 * 1024 else {
             throw PairingError.invalidFile(Loc.s("file lớn hơn 1 MB", "file is larger than 1 MB", "文件大于 1 MB"))
         }
-        guard let root = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil))
-                as? [String: Any] else {
-            throw PairingError.invalidFile(Loc.s("không phải file plist", "not a plist file", "不是 plist 文件"))
+        guard let root = Self.decodePairingDictionary(from: data) else {
+            throw PairingError.invalidFile(Loc.s("không phải file plist hoặc JSON hợp lệ",
+                                                 "not a valid plist or JSON pairing file",
+                                                 "不是有效的 plist 或 JSON 配对文件"))
         }
         guard let directory = pairingDirectory,
               let remoteURL = pairingFileURL,
@@ -323,8 +384,9 @@ final class PairingLogService {
         }
     }
 
-    /// Route and port of the last successful scan; the hardware read reuses them.
+    /// Route, address and port of the last successful scan; the hardware read reuses them.
     private(set) var lastRoute = ""
+    private(set) var lastDeviceIP = LocalVPNConnection.defaultAddress
     private(set) var lastRemotePort = LocalVPNConnection.defaultPort
 
     /// iOS 26+ refuses lockdown service connections from the network (EPIPE
@@ -349,25 +411,39 @@ final class PairingLogService {
         guard isConfigured else {
             throw supportsOnDevicePairing ? PairingError.notPaired : PairingError.missingFile
         }
-        let deviceIP = LocalVPNConnection.deviceAddress
+        let endpoint = LocalVPNConnection.resolveEndpoint(preferLoopback: true)
+        let deviceIP = endpoint?.address ?? LocalVPNConnection.deviceAddress
+        lastDeviceIP = deviceIP
 
         let started = Date()
         var session: OpaquePointer?
         var failures: [String] = []
 
-        // 0. Every route needs LocalDevVPN: one bounded check of lockdownd first
-        //    instead of three routes each timing out on a dead VPN. If only
-        //    62078 is silent, a Remote Pairing record still gets its own try.
-        progress(Loc.s("Đang kiểm tra LocalDevVPN (\(deviceIP))…",
-                       "Checking LocalDevVPN (\(deviceIP))…",
-                       "正在检查 LocalDevVPN（\(deviceIP)）…"))
+        // 0. Prefer a live local loopback proxy (127.0.0.1), then an active utun*
+        //    interface, then fall back to LocalDevVPN (10.7.0.1) with a bounded check.
         var lockdownReachable = true
-        do {
-            try LocalVPNConnection.checkDeviceReachable(address: deviceIP)
-        } catch {
-            guard hasRemotePairingRecord else { throw error }
-            lockdownReachable = false
-            failures.append(error.localizedDescription)
+        if let endpoint {
+            lockdownReachable = endpoint.lockdownReachable
+            if endpoint.isLoopback {
+                progress(Loc.s("Đang kết nối qua loopback cục bộ (\(deviceIP))…",
+                               "Connecting via local loopback (\(deviceIP))…",
+                               "正在通过本地回环（\(deviceIP)）连接…"))
+            } else {
+                progress(Loc.s("Đã phát hiện đường hầm (\(deviceIP))…",
+                               "Detected active tunnel (\(deviceIP))…",
+                               "已检测到活动隧道（\(deviceIP)）…"))
+            }
+        } else {
+            progress(Loc.s("Đang kiểm tra loopback / LocalDevVPN (\(deviceIP))…",
+                           "Checking loopback / LocalDevVPN (\(deviceIP))…",
+                           "正在检查回环 / LocalDevVPN（\(deviceIP)）…"))
+            do {
+                try LocalVPNConnection.checkDeviceReachable(address: deviceIP)
+            } catch {
+                guard hasRemotePairingRecord else { throw error }
+                lockdownReachable = false
+                failures.append(error.localizedDescription)
+            }
         }
 
         typealias Route = (name: String, connect: () throws -> OpaquePointer)
@@ -548,7 +624,9 @@ final class PairingLogService {
     func readHardwareReport() throws -> [String: Any] {
         operationLock.lock()
         defer { operationLock.unlock() }
-        let deviceIP = LocalVPNConnection.deviceAddress
+        let deviceIP = lastRoute.isEmpty
+            ? (LocalVPNConnection.resolveEndpoint(preferLoopback: true)?.address ?? LocalVPNConnection.deviceAddress)
+            : lastDeviceIP
         // Same route as the scan that just worked: Remote Pairing when that is
         // what connected (always on iOS 26+), otherwise lockdown.
         let useRemote = hasRemotePairingRecord

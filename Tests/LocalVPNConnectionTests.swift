@@ -14,14 +14,15 @@ struct LocalVPNConnectionTests {
             ("10.7.0.1", "10.7.0.1"),
             (" 10.7.0.1/32\n", "10.7.0.1"),
             ("10.7.1.2/24", "10.7.1.2"),
-            ("192.168.4.9", "192.168.4.9")
+            ("192.168.4.9", "192.168.4.9"),
+            ("127.0.0.1", "127.0.0.1")
         ] {
             let actual = try LocalVPNConnection.normalizedAddress(input)
             expect(actual == expected, "CIDR/address normalization: \(input)")
         }
         for input in ["", "10.7.0", "10.7.0.999", "10.7.0.1/33", "10.7.0.1/",
                       "10.7.0.1/32/32", "10.7.0.1:49152", "localhost", "::1",
-                      "127.0.0.1", "0.0.0.0", "255.255.255.255", "224.0.0.1",
+                      "0.0.0.0", "255.255.255.255", "224.0.0.1",
                       "10.7.0.-1", "10.7.0.+1"] {
             do {
                 _ = try LocalVPNConnection.normalizedAddress(input)
@@ -220,7 +221,37 @@ struct LocalVPNConnectionTests {
                 expect(Date().timeIntervalSince(start) < 5, "TCP failure exceeded its deadline")
             }
         }
-        print("LocalVPNConnection: endpoint validation, port discovery, retry, TCP readiness and failure tests passed")
+        // Loopback endpoint selection: accept connected loopback, ignore RST on loopback.
+        let loopbackHit = LocalVPNConnection.resolveEndpoint(
+            preferLoopback: true,
+            tunnelAddresses: ["10.9.0.1"]
+        ) { ip, port, _ in
+            if ip == "127.0.0.1" && port == 49152 { return 0 }
+            if ip == "10.7.0.1" && port == 62078 { return ECONNREFUSED }
+            return ETIMEDOUT
+        }
+        expect(loopbackHit?.address == "127.0.0.1" && loopbackHit?.isLoopback == true && loopbackHit?.rsdReachable == true,
+               "Loopback listening on 49152 must win over tunnel/VPN addresses")
+
+        let tunnelFallback = LocalVPNConnection.resolveEndpoint(
+            preferLoopback: true,
+            tunnelAddresses: ["10.9.0.1"]
+        ) { ip, port, _ in
+            if ip == "127.0.0.1" { return ECONNREFUSED }
+            if ip == "10.9.0.1" && port == 62078 { return ECONNREFUSED }
+            if ip == "10.7.0.1" && port == 49152 { return 0 }
+            return ETIMEDOUT
+        }
+        expect(tunnelFallback?.address == "10.9.0.1" && tunnelFallback?.isLoopback == false && tunnelFallback?.lockdownReachable == true,
+               "Loopback ECONNREFUSED must fall back to discovered tunnel interface before 10.7.0.1")
+
+        let noRoute = LocalVPNConnection.resolveEndpoint(
+            preferLoopback: true,
+            tunnelAddresses: []
+        ) { _, _, _ in ETIMEDOUT }
+        expect(noRoute == nil, "Unreachable endpoints must return nil")
+
+        print("LocalVPNConnection: endpoint validation, port discovery, retry, TCP readiness, loopback and failure tests passed")
     }
 
     static func main() {
