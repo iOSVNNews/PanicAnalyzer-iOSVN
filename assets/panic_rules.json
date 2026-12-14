@@ -1,5 +1,130 @@
 [
   {
+    "id": "kernel-memorystatus-exhausted",
+    "family": "Memory",
+    "baseSeverity": "warning",
+    "subsystemWeight": 0,
+    "escalateAt": 4,
+    "windowHours": 48,
+    "match": {
+      "regexAny": [
+        "^\\s*(?:panic\\([^\\r\\n)]{1,160}\\):[ \\t]*)?memorystatus:[ \\t]*all victims exhausted\\b"
+      ]
+    },
+    "title": "Kernel panic khi không thể giải phóng thêm bộ nhớ",
+    "title_en": "Kernel panic after memory reclamation was exhausted",
+    "title_zh": "内存回收耗尽后的内核异常",
+    "suspected": "Hệ thống không phục hồi được sau khi thu hồi bộ nhớ; chưa xác định linh kiện",
+    "suspected_en": "The system could not recover after memory reclamation; no part identified",
+    "suspected_zh": "内存回收后系统仍未恢复；未定位到具体部件",
+    "subsystem": "Memory Manager",
+    "advice": "Nếu lặp lại, so các log cùng phiên bản iOS và ghi lại lúc xảy ra. Dòng này không đủ để kết luận hỏng RAM hoặc bộ nhớ trong.",
+    "advice_en": "If it repeats, compare reports from the same iOS version and note what the device was doing. This message alone does not establish failed RAM or storage.",
+    "advice_zh": "若重复出现，请比较同一 iOS 版本的报告并记录发生时的操作。此信息不足以判断运行内存或存储损坏。",
+    "confidence": "Trung bình",
+    "source": "https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_memorystatus.c#L4950-L4982"
+  },
+  {
+    "id": "iokit-driver-power-transition-timeout",
+    "family": "Power",
+    "baseSeverity": "warning",
+    "subsystemWeight": 0,
+    "escalateAt": 4,
+    "windowHours": 48,
+    "match": {
+      "regexAny": [
+        "^\\s*panic\\([^\\r\\n)]{1,160}\\):[ \\t]*[A-Za-z0-9_.$-]+::setPowerState\\([^\\r\\n]{1,160}\\)[ \\t]+timed out after[ \\t]+\\d+[ \\t]+ms\\b"
+      ]
+    },
+    "title": "Trình điều khiển quá hạn khi đổi trạng thái nguồn",
+    "title_en": "Driver timed out during a power-state transition",
+    "title_zh": "驱动程序切换电源状态超时",
+    "suspected": "Trình điều khiển ghi trong dòng panic; chưa xác định linh kiện",
+    "suspected_en": "The driver named in the panic line; no part identified",
+    "suspected_zh": "异常行中列出的驱动；未定位到具体部件",
+    "subsystem": "IOKit Power Management",
+    "advice": "Nếu lặp lại, so tên trình điều khiển trong các log và ghi lại có xảy ra khi khóa, mở máy hoặc đổi phụ kiện không. Chưa đủ căn cứ để thay linh kiện.",
+    "advice_en": "If it repeats, compare the driver name across reports and note whether it occurs during lock, wake, or accessory changes. This does not justify replacing a part.",
+    "advice_zh": "若重复出现，请对比报告中的驱动名称，并记录是否发生在锁屏、唤醒或更换配件时。不要仅据此更换部件。",
+    "confidence": "Trung bình",
+    "source": "https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/iokit/Kernel/IOServicePM.cpp#L5622-L5680"
+  },
+  {
+    "id": "shutdown-storage-no-space",
+    "family": "Storage",
+    "baseSeverity": "warning",
+    "subsystemWeight": 0,
+    "escalateAt": 4,
+    "windowHours": 48,
+    "match": {
+      "regexAny": [
+        "^\\s*(?:panic\\([^\\r\\n)]{1,160}\\):[ \\t]*)?system_shutdown cluster_push_err failed with ENOSPC \\d+ times\\b"
+      ]
+    },
+    "title": "Hệ thống báo hết chỗ khi ghi dữ liệu lúc tắt máy",
+    "title_en": "System reported no space while flushing data at shutdown",
+    "title_zh": "关机写回数据时系统报告空间不足",
+    "suspected": "Thao tác ghi khi tắt máy không còn chỗ; chưa xác định ổ lưu trữ hỏng",
+    "suspected_en": "A shutdown write ran out of space; storage hardware failure is not established",
+    "suspected_zh": "关机写入遇到空间不足；无法据此确定存储硬件故障",
+    "subsystem": "Shutdown storage flush",
+    "advice": "Xem Dung lượng iPhone và sao lưu dữ liệu. Nếu lỗi lặp lại dù còn dung lượng trống, thu thêm log để đối chiếu. Không kết luận hỏng NAND từ dòng này.",
+    "advice_en": "Check iPhone Storage and back up the device. If it repeats with free space available, compare additional reports. This line alone does not indicate failing flash storage.",
+    "advice_zh": "检查 iPhone 储存空间并备份设备。若有可用空间时仍重复出现，请对比更多报告。不要仅凭此行判定闪存损坏。",
+    "confidence": "Trung bình",
+    "source": "https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_shutdown.c#L264-L272"
+  },
+  {
+    "id": "iokit-registry-busy-panic",
+    "family": "KernelPanic",
+    "baseSeverity": "warning",
+    "subsystemWeight": 0,
+    "escalateAt": 4,
+    "windowHours": 48,
+    "match": {
+      "regexAny": [
+        "^\\s*panic\\([^\\r\\n)]{1,160}\\):[ \\t]*(?:busy timeout\\[\\d+\\]|IOKit Daemon \\([^\\r\\n)]{1,64}\\) stall\\[\\d+\\]),[ \\t]*\\(\\d+s\\):"
+      ]
+    },
+    "title": "Kernel panic khi IOKit chờ dịch vụ hoặc trình điều khiển",
+    "title_en": "Kernel panic while IOKit waited for a service or driver",
+    "title_zh": "IOKit 等待服务或驱动程序时发生内核异常",
+    "suspected": "Dịch vụ hoặc trình điều khiển chưa kết thúc thao tác; không chỉ ra linh kiện hỏng",
+    "suspected_en": "A service or driver did not finish an operation; no failed part identified",
+    "suspected_zh": "服务或驱动未完成操作；未确定故障部件",
+    "subsystem": "IOKit Registry",
+    "advice": "So tên dịch vụ được nêu trong các lần lỗi. Ghi lại phụ kiện đang dùng nếu lỗi lặp lại; một lần timeout không đủ để kết luận lỗi bo mạch.",
+    "advice_en": "Compare the service named across reports. If it repeats, note connected accessories; one timeout is not enough to diagnose a board fault.",
+    "advice_zh": "对比多份报告中的服务名称。重复出现时记录连接的配件；单次超时不足以判断主板故障。",
+    "confidence": "Trung bình",
+    "source": "https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/iokit/Kernel/IOService.cpp#L5928-L5948"
+  },
+  {
+    "id": "kernel-zone-map-exhaustion",
+    "family": "Memory",
+    "baseSeverity": "warning",
+    "subsystemWeight": 0,
+    "escalateAt": 4,
+    "windowHours": 48,
+    "match": {
+      "regexAny": [
+        "^\\s*(?:panic\\([^\\r\\n)]{1,160}\\):[ \\t]*)?(?:zalloc\\[\\d+\\]:[ \\t]*zone map exhausted while allocating from zone[ \\t]+\\[|zone map exhaustion:[ \\t]*waited for[ \\t]+\\d+ms[ \\t]*\\(pages:)"
+      ]
+    },
+    "title": "Kernel cạn vùng cấp phát bộ nhớ",
+    "title_en": "Kernel memory allocation zone exhausted",
+    "title_zh": "内核内存分配区耗尽",
+    "suspected": "Vùng cấp phát của kernel hết chỗ; chưa xác định nguyên nhân",
+    "suspected_en": "A kernel allocation area ran out of space; the underlying cause is not established",
+    "suspected_zh": "内核分配区空间不足；根本原因尚未确定",
+    "subsystem": "Kernel memory allocation",
+    "advice": "Nếu lặp lại, so tên vùng cấp phát giữa các log và ghi lại phiên bản iOS. Dòng này không xác nhận hỏng RAM.",
+    "advice_en": "If it repeats, compare the allocation zone named across reports and record the iOS version. This does not establish failed RAM.",
+    "advice_zh": "若重复出现，请对比报告中的分配区名称，并记录 iOS 版本。此信息不能证明运行内存损坏。",
+    "confidence": "Trung bình",
+    "source": "https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/zalloc.c#L4408-L4420"
+  },
+  {
     "id": "i2c-scl-stuck-low",
     "family": "I2C",
     "baseSeverity": "warning",
