@@ -1,8 +1,8 @@
 {
   "version": "2.9",
-  "build": "66",
-  "commit": "df3b61e",
-  "rules": 55,
+  "build": "74",
+  "commit": "fba91ef",
+  "rules": 58,
   "url": "https://github.com/iOSVNNews/PanicAnalyzer-iOSVN/releases/latest",
-  "notes": "Bộ luật 55 lỗi"
+  "notes": "Bộ luật 58 lỗi"
 }
