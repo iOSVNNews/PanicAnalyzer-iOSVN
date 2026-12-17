@@ -1,5 +1,57 @@
 [
   {
+    "id": "button-requested-reset",
+    "family": "Reset",
+    "baseSeverity": "normal",
+    "subsystemWeight": 0,
+    "escalateAt": 65535,
+    "windowHours": 48,
+    "reportOnly": true,
+    "match": {
+      "regexAny": [
+        "^[ \\t]*panic\\(cpu[ \\t]+\\d+[ \\t]+caller[ \\t]+0x[0-9a-f]+\\):[ \\t]*btn_rst[ \\t]*(?:\\r?\\n|$)"
+      ]
+    },
+    "title": "Khởi động lại cưỡng bức qua nút (btn_rst)",
+    "title_en": "Button-triggered force restart (btn_rst)",
+    "title_zh": "按键触发的强制重启（btn_rst）",
+    "suspected": "Không xác định linh kiện lỗi từ log này",
+    "suspected_en": "No faulty component identified by this report",
+    "suspected_zh": "此报告未确定故障部件",
+    "subsystem": "Button reset",
+    "advice": "Nếu bạn dùng nút để buộc khởi động lại, log này ghi nhận thao tác đó và không giải thích vì sao máy bị treo trước đó. Nếu máy tự khởi động lại, ghi lại lúc xảy ra và đối chiếu log panic-full khác. Không thay linh kiện chỉ dựa trên log này.",
+    "advice_en": "If you used the buttons to force restart, this report records that action, not the cause of any earlier freeze. For spontaneous restarts, record the time and compare other panic-full reports. Do not replace a part based on this report alone.",
+    "advice_zh": "若使用按键强制重启，此报告记录的是重启动作，并非此前卡死的原因。若设备自行重启，请记录时间并对照其他 panic-full 报告。不要仅依据此报告更换部件。",
+    "confidence": "Cao",
+    "source": "https://support.apple.com/guide/iphone/force-restart-iphone-iph8903c3ee6/ios"
+  },
+  {
+    "id": "kernel-zone-map-exhaustion",
+    "family": "Memory",
+    "baseSeverity": "warning",
+    "subsystemWeight": 0,
+    "escalateAt": 4,
+    "windowHours": 48,
+    "match": {
+      "regexAny": [
+        "^[ \\t]*(?:panic\\([^\\r\\n)]{1,160}\\):[ \\t]*)?zalloc\\[\\d{1,10}\\]:[ \\t]*zone map exhausted while allocating\\b",
+        "^[ \\t]*(?:panic\\([^\\r\\n)]{1,160}\\):[ \\t]*)?zone map exhaustion:[ \\t]*waited for \\d{1,10}ms\\b"
+      ]
+    },
+    "title": "Kernel panic do cạn vùng cấp phát bộ nhớ",
+    "title_en": "Kernel panic from zone map exhaustion",
+    "title_zh": "内核内存分配区域耗尽",
+    "suspected": "Bộ cấp phát bộ nhớ của kernel; chưa xác định RAM hoặc bộ nhớ trong hỏng",
+    "suspected_en": "Kernel memory allocator; no evidence of failed RAM or storage from this line alone",
+    "suspected_zh": "内核内存分配器；仅此信息不能证明内存或存储硬件损坏",
+    "subsystem": "XNU Zone Allocator",
+    "advice": "So sánh các log lặp lại cùng phiên bản hệ điều hành. Ghi lại ứng dụng và thao tác lúc xảy ra; không thay RAM hoặc bộ nhớ trong chỉ từ dấu hiệu này.",
+    "advice_en": "Compare recurring logs on the same OS version. Note the app and activity at the time; don't replace RAM or storage from this signature alone.",
+    "advice_zh": "请比较相同系统版本的重复报告并记录当时的应用和操作；不要仅据此更换内存或存储。",
+    "confidence": "Trung bình",
+    "source": "https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/zalloc.c#L4150-L4265"
+  },
+  {
     "id": "kernel-memorystatus-exhausted",
     "family": "Memory",
     "baseSeverity": "warning",
