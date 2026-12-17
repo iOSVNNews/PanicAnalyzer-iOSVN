@@ -11,3 +11,10 @@
 | [Apple: Profiles and Logs](https://developer.apple.com/feedback-assistant/profiles-and-logs/?platform=ios) · [MetricKit](https://developer.apple.com/documentation/metrickit) | Thêm đầu vào hiệu năng và sysdiagnose có chọn lọc; MetricKit cho chẩn đoán của app | Không dùng MetricKit như nguồn dump linh kiện hoặc log của toàn máy |
 
 Giữ log thiết bị nguyên bản ở nơi riêng. Khi thêm luật, lưu kiểu báo cáo, chữ ký tối thiểu đã bỏ định danh, nguồn có thể kiểm tra, phiên bản/phạm vi áp dụng và bài thử dương/âm. Không đưa serial, mã sự cố thật, đường dẫn riêng, dữ liệu sysdiagnose hoặc log thô lên GitHub. Chỉ kết luận hỏng linh kiện nếu có bằng chứng độc lập đủ mạnh.
+
+## Chi tiết chẩn đoán crash ứng dụng
+
+- [Apple: thiếu framework](https://developer.apple.com/documentation/xcode/addressing-missing-framework-crashes) và [TN2435: nhúng framework](https://developer.apple.com/library/archive/technotes/tn2435/_index.html): chỉ dùng thông tin kết thúc của DYLD để phân biệt thiếu thư viện, sai kiến trúc và lỗi nạp khác.
+- [Apple: quyền truy cập dữ liệu nhạy cảm](https://developer.apple.com/documentation/uikit/requesting-access-to-protected-resources): chỉ gắn lỗi thiếu mô tả quyền khi TCC ghi rõ thiếu mô tả; người dùng từ chối quyền không phải cùng lỗi.
+- [Apple: EXC_GUARD](https://developer.apple.com/documentation/xcode/exc_guard) và [truy cập bộ nhớ](https://developer.apple.com/documentation/xcode/investigating-memory-access-crashes): phân biệt vi phạm tài nguyên tệp và các kiểu truy cập bộ nhớ; không suy ra hỏng phần cứng.
+- [Apple: SIGKILL](https://developer.apple.com/documentation/xcode/sigkill) và [watchdog](https://developer.apple.com/documentation/xcode/addressing-watchdog-terminations): giải thích khóa tài nguyên khi chạy nền, nhiệt và app phản hồi quá chậm; phải đối chiếu namespace của báo cáo.
