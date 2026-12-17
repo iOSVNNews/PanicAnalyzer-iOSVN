@@ -118,6 +118,78 @@ test('timestamps preserve explicit timezone and fractional seconds', () => {
   for (const text of ['2026-07-08T03:05:06.125Z', '2026-07-08 10:05:06.125 +0700', '2026-07-08T10:05:06.125+07:00'])
     assert.equal(ctx.parseTimestamp(text), when);
 });
+test('button-triggered force restart is informational, not a diagnosis of failed hardware', () => {
+  const report = parse({
+    bug_type: 151,
+    build: 'iPhone OS 18.7 (22H001)',
+    product: 'iPhone11,6',
+    panicString: 'panic(cpu 2 caller 0x10): btn_rst\nDebugger message: panic\nKernel Extensions in backtrace:\ncom.apple.driver.AppleM68Buttons'
+  }, 'forceReset-full-2026-12-01-110000.ips');
+  assert.equal(report.ruleId, 'button-requested-reset');
+  assert.equal(report.severity, 'normal');
+  assert.match(report.suspectedComponent, /Không xác định linh kiện/);
+  assert.equal(ctx.computeSeverity({baseSeverity: report.baseSeverity, rule: report.rule, windowCount: 200000}), 'normal');
+  assert.match(ctx.computeSignature(report), /^Report::button-requested-reset::iPhone11,6$/);
+});
+test('force-reset words outside the exact primary line do not override a different panic', () => {
+  assert.equal(parse({bug_type: 210, panicString: msg + '\nloaded kexts:\nbtn_rst'}).ruleId, 'kernel-panic-unknown');
+  assert.equal(parse({bug_type: 210, panicString: msg, notes: 'panic(cpu 0 caller 0x10): btn_rst'}).ruleId, 'kernel-panic-unknown');
+  assert.equal(parse({bug_type: 210, panicString: 'panic(cpu 0 caller 0x10): btn_rst_invalid'}).ruleId, 'kernel-panic-unknown');
+});
+test('repeat exports do not inflate counts, but two distinct events still count', () => {
+  const id = '00000001-0000-4000-8000-000000000001';
+  const other = '00000002-0000-4000-8000-000000000002';
+  const base = {bug_type: 151, panicString: 'panic(cpu 1 caller 0x10): btn_rst'};
+  const one = parse({...base, incident: id}, 'first.ips');
+  const repeat = parse(ips({bug_type: 151}, {...base, incident: id}), 'renamed.ips');
+  const second = parse({...base, incident: other}, 'second.ips');
+  assert.equal(repeat.incidentId, id);
+  assert.equal(ctx.uniqueDiagnosticRecords([one, repeat, second, {...second}]).length, 2);
+  assert.equal(ctx.groupDiagnosticRecords(ctx.uniqueDiagnosticRecords([one,repeat,second]))[0].count, 2);
+  assert.equal(ctx.uniqueDiagnosticRecords([{rawText:'x',incidentId:'unknown'},{rawText:'y',incidentId:'unknown'}]).length, 2);
+});
+test('the parts status does not infer hardware health from biometrics eligibility or missing data', () => {
+  assert.equal(ctx.t('parts.status.no_flag'), 'Chưa đủ dữ liệu để xác thực linh kiện');
+  assert.match(ctx.t('parts.bio.not_enrolled'), /chưa kiểm được hoạt động/);
+});
+test('Jetsam takes the reason only from the stopped process', () => {
+  for (const reason of ['per-process-limit','vm-pageshortage','vnode-limit','highwater','fc-thrashing']) {
+    const r = parse(ips({bug_type: 298}, { largestProcess: 'Biggest', processes: [
+      {name: 'Biggest', rpages: 99999}, {name: 'Stopped', rpages: 999, reason}
+    ]}));
+    assert.equal(r.ruleId, 'jetsam-memory');
+    assert.equal(r.jetsamReason, reason);
+    assert.match(r.title, /Stopped/);
+    assert.doesNotMatch(r.title, /Biggest/);
+    assert.equal(ctx.computeSignature(r), 'Jetsam::' + reason + '::Stopped');
+  }
+  const r = parse({bug_type:298, reason:'vm-pageshortage',
+    processes:[{name:'First',reason:'per-process-limit'},{name:'Second',reason:'vnode-limit'}]});
+  assert.equal(r.jetsamReason, undefined);
+});
+test('XNU zone-map exhaustion does not claim defective RAM', () => {
+  for (const signature of ['zalloc[3]: zone map exhausted while allocating', 'zone map exhaustion: waited for 500ms']) {
+    const r = parse({bug_type:210,panicString:'panic(cpu 1 caller 0x10): ' + signature});
+    assert.equal(r.ruleId, 'kernel-zone-map-exhaustion');
+    assert.match(r.suspectedComponent,/chưa xác định RAM/);
+    assert.equal(parse({bug_type:210,panicString:msg,notes:signature}).ruleId, 'kernel-panic-unknown');
+  }
+});
+test('outer Analytics counters are not twenty device failures or kernel panics', () => {
+  const header = JSON.stringify({bug_type:'211',os_version:'iPhone OS 27.2.1'});
+  const rows = JSON.stringify({name:'LogWritingUsage',message:{bug_type:'210',Count:2},
+    quote:'panic(cpu 0 caller 0x10): generic stop'});
+  for (const name of ['Retired/Analytics-2026-12-15-084617.0002.ips.ca.synced',
+    'Retired/Analytics-2026-12-15-082805.session.ips.ca.synced','Analytics-2026-12-15-084617.ips']) {
+    const r = parse(header + '\n' + rows + '\n' + rows, name);
+    assert.equal(r.ruleId,'analytics-aggregate');
+    assert.equal(r.logType,'analytics_aggregate');
+    assert.equal(r.severity,'normal');
+    assert.equal(ctx.computeSeverity({rule:r.rule,windowCount:20}), 'normal');
+  }
+  assert.equal(parse({bug_type:210,panicString:msg},'Analytics-2026-12-15-084617.ips').ruleId,'kernel-panic-unknown');
+  assert.notEqual(parse(header + '\n' + rows, 'renamed.ips').ruleId,'analytics-aggregate');
+});
 console.log('Synthetic diagnostic checks: ' + passed + '/' + total);
 const samples = json('sample_logs');
 const actual = samples.map(sample => parse(sample.content, sample.name).ruleId);
