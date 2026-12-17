@@ -595,6 +595,14 @@ function parseLogContent(rawText, filename = "log.ips") {
   if (crash) {
     const app = crash.name || crash.procName || '?';
     record.title = appResource ? app + ' · ' + record.title : t('crash.app.title', { app });
+    if (!appResource && crash.diagnosis && record.ruleId === 'generic-app-crash') {
+      const key = 'crash.diagnosis.' + crash.diagnosis;
+      record.ruleId = 'app-crash-' + crash.diagnosis;
+      record.rule = { ...record.rule, id: record.ruleId };
+      record.title += ' · ' + t(key + '.title');
+      record.suspectedComponent = t(key + '.title');
+      record.repairAdvice = t(key + '.advice');
+    }
     // Luật chung "lỗi app bên thứ ba" không đúng với app của Apple.
     if (crash.firstParty === true && record.ruleId === 'generic-app-crash') {
       record.suspectedComponent = t('crash.app.appleSuspect', { app: crash.name || crash.procName });
@@ -625,7 +633,7 @@ function extractAppCrash(head, body, rawText, bugType, filename) {
     (legacyText && (/^Exception Type:/m.test(rawText) || String(filename).endsWith('.crash')));
   if (!isCrash) return null;
   const info = { name: '', bundleID: '', version: '', procName: '', exceptionType: '', signal: '',
-    subtype: '', termination: '', terminationKey: '', reasons: '', crashedIn: '', firstParty: null, time: '' };
+    subtype: '', termination: '', terminationNamespace: '', terminationKey: '', reasons: '', crashedIn: '', firstParty: null, time: '' };
   if (head) {
     info.name = String(head.app_name || head.name || '');
     info.bundleID = String(head.bundleID || '');
@@ -646,10 +654,13 @@ function extractAppCrash(head, body, rawText, bugType, filename) {
     info.subtype = String(ex.subtype || '');
     const term = body.termination || {};
     if (term.namespace || term.code !== undefined) {
+      info.terminationNamespace = String(term.namespace || '').toUpperCase();
       const code = term.namespace === 'SIGNAL' ? String(term.code) : hexCode(term.code);
       info.termination = [term.namespace, code, term.indicator].filter(v => v !== undefined && v !== '').join(' ');
       info.terminationKey = TERMINATION_CODES[hexCode(term.code).replace(/^0x/, '')] || '';
-      if (Array.isArray(term.reasons)) info.reasons = term.reasons.slice(0, 3).join(' | ').slice(0, 300);
+      const values = field => (Array.isArray(field) ? field.slice(0, 3) : [field])
+        .filter(value => typeof value === 'string');
+      info.reasons = [...values(term.reasons), ...values(term.details)].join(' | ').slice(0, 800);
       if (term.byProc) info.termination += ` (${term.byProc})`;
     }
     const threads = Array.isArray(body.threads) ? body.threads : [];
@@ -667,14 +678,45 @@ function extractAppCrash(head, body, rawText, bugType, filename) {
     if (exc) { info.exceptionType = exc[1]; info.signal = exc[2] || ''; }
     info.subtype = line(/^Exception (?:Subtype|Codes):\s+(.+)$/m);
     info.termination = line(/^Termination Reason:\s+(.+)$/m);
+    info.terminationNamespace = info.termination.match(/^(?:Namespace[ \t]+)?(DYLD|TCC|CODESIGNING|RUNNINGBOARD|FRONTBOARD|SPRINGBOARD|WATCHDOG)\b/i)?.[1].toUpperCase() || '';
+    info.reasons = line(/^Termination Description:[ \t]*(.{1,800})$/m);
     const code = info.termination.match(/0x([0-9a-f]{8})/i);
     info.terminationKey = code ? TERMINATION_CODES[code[1].toLowerCase()] || '' : '';
     const crashed = rawText.match(/^Thread \d+ Crashed:[^\n]*\n\d+\s+(\S+)/m);
     if (crashed) info.crashedIn = crashed[1];
   }
   info.name = info.name || info.procName;
+  info.diagnosis = appCrashDiagnosis(info);
   if (!info.name && !info.exceptionType && !info.termination) return null;
   return info;
+}
+
+// Interpret the report's own termination metadata and exception fields.
+// Do not inspect loaded frameworks, app names or arbitrary log prose.
+function appCrashDiagnosis(crash) {
+  const namespace = crash.terminationNamespace;
+  const reason = crash.termination + ' ' + crash.reasons;
+  if (namespace === 'DYLD') {
+    if (/\b(?:wrong architecture|incompatible architecture)\b/i.test(reason)) return 'dyld-architecture';
+    if (/\b(?:library not loaded|library missing)\b/i.test(reason)) return 'dyld-missing';
+    return 'dyld-other';
+  }
+  if (namespace === 'TCC' && /\b(?:without a usage description|usage description (?:string )?is missing|missing (?:a )?(?:privacy )?usage description)\b/i.test(reason))
+    return 'privacy-purpose';
+  if (namespace === 'CODESIGNING') return 'code-signature';
+  if (['RUNNINGBOARD','FRONTBOARD','SPRINGBOARD','WATCHDOG'].includes(namespace)) {
+    if (crash.terminationKey === 'crash.term.watchdog') return 'watchdog';
+    if (crash.terminationKey === 'crash.term.dead10cc') return 'background-lock';
+    if (crash.terminationKey === 'crash.term.thermal') return 'thermal';
+  }
+  if (crash.exceptionType === 'EXC_GUARD' && /^GUARD_TYPE_FD\b/.test(crash.subtype)) return 'guard-fd';
+  if (crash.exceptionType === 'EXC_BAD_ACCESS') {
+    if (/^KERN_INVALID_ADDRESS\b/.test(crash.subtype)) return 'invalid-address';
+    if (/^KERN_PROTECTION_FAILURE\b/.test(crash.subtype)) return 'memory-protection';
+    if (/^KERN_MEMORY_ERROR\b/.test(crash.subtype)) return 'memory-unavailable';
+    if (/^EXC_ARM_DA_ALIGN\b/.test(crash.subtype)) return 'memory-alignment';
+  }
+  return '';
 }
 
 // Lý do ngắn: loại exception, tín hiệu, lý do kết thúc.
@@ -752,6 +794,8 @@ const REPORT_EXPLANATIONS = {
 };
 
 const FALLBACK_RULES = {
+  app_crash: { id: 'generic-app-crash', family: 'AppCrash', baseSeverity: 'normal',
+    titleKey: 'rec.defaultTitle', subsystem: 'App', confidence: 'Trung bình' },
   resource_unknown: { id: 'resource-unknown', family: 'Resource', baseSeverity: 'normal',
     titleKey: 'resource.unknown', suspectedKey: 'rule.gen.s',
     adviceKey: 'resource.advice', confidence: 'Thấp' },
@@ -866,6 +910,10 @@ function applyRules(record, text, reportType = record.logType) {
       if (reportType === 'cpu_resource' && r.id !== 'cpu-resource') continue;
       if (reportType === 'disk_writes' && r.id !== 'disk-writes') continue;
       if (reportType === 'app_crash' && !['panicanalyzer-crash', 'generic-app-crash', 'springboard-crash'].includes(r.id)) continue;
+      if (reportType === 'app_crash' && r.id === 'springboard-crash') {
+        const app = record.appCrash;
+        if (!app || ![app.procName, app.name, app.bundleID].some(v => /^(?:SpringBoard|com\.apple\.springboard)$/i.test(v))) continue;
+      }
       if (['stackshot', 'diagnostic_telemetry', 'analytics_aggregate', 'resource_wakeups', 'resource_memory', 'resource_unknown'].includes(reportType)) continue;
     } else if (reportType === 'kernel_panic') {
       if (['springboard-crash', 'generic-app-crash', 'cpu-resource', 'disk-writes', 'jetsam-memory'].includes(r.id)) continue;
@@ -971,7 +1019,7 @@ function computeSignature(rec) {
     return `I2C::${e.bus}::${e.address || 'noaddr'}::${e.error}`;
   }
   if (rec.logType === 'app_crash') {
-    const limit = rec.exceptionType === 'EXC_RESOURCE' ? '::' + rec.ruleId : '';
+    const limit = rec.exceptionType === 'EXC_RESOURCE' || rec.appCrash?.diagnosis ? '::' + rec.ruleId : '';
     return `AppCrash::${rec.processName || 'unknown'}::${rec.exceptionType || ''}` + limit;
   }
   // Log không phải kernel panic (nhiệt, SpringBoard, watchdog…): phần đầu file
