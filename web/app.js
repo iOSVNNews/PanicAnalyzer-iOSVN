@@ -403,6 +403,17 @@ function extractI2CEvents(text) {
   return events;
 }
 
+// Apple Jetsam reports put reason on the jettisoned process, not on the
+// largest process. Don't attribute an ambiguous or unsupported report.
+function parseJetsamReason(body) {
+  const reasons = new Set(['per-process-limit', 'vm-pageshortage', 'vnode-limit', 'highwater', 'fc-thrashing']);
+  if (!Array.isArray(body?.processes) || body.processes.length > 10000) return null;
+  const stopped = body.processes.filter(p => typeof p?.reason === 'string' && p.reason.trim().length);
+  if (stopped.length !== 1 || !reasons.has(stopped[0].reason)) return null;
+  return { reason: stopped[0].reason, process: /^[a-z0-9_.+-]{1,128}$/i.test(stopped[0].name || '')
+    ? stopped[0].name : '' };
+}
+
 function parseLogContent(rawText, filename = "log.ips") {
   const record = {
     filename, rawText,
@@ -439,7 +450,8 @@ function parseLogContent(rawText, filename = "log.ips") {
   }
   if (head) {
     record.bugType = String(head.bug_type ?? body?.bug_type ?? record.bugType);
-    record.incidentId = head.incident_id || '';
+    record.incidentId = [head.incident_id, head.incident, body?.incident_id, body?.incident]
+      .find(value => typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/i.test(value)) || '';
     record.osVersion = head.os_version || '';
     record.timestampMs = parseTimestamp(head.timestamp);
   }
@@ -466,6 +478,11 @@ function parseLogContent(rawText, filename = "log.ips") {
     record.panicString = crashSummaryText(crash);
   }
 
+  // A daily Analytics container can cite bug types and quote diagnostics
+  // inside its counters. They are not primary panic reports. Require both
+  // the observed outer header and its Apple Analytics filename family.
+  const analyticsContainer = !crash && !record.panicString && record.bugType === '211' &&
+    /(?:^|[\\/])Analytics-\d{4}-\d{2}-\d{2}-\d{6}(?:[.\w-]{0,32})\.ips(?:\.ca)?(?:\.synced)?$/i.test(String(filename));
   let hasPanicMessage = Boolean(record.panicString);
   if (!record.panicString) {
     const pm = rawText.match(/"panicString"\s*:\s*"([^"]+)"/);
@@ -500,7 +517,7 @@ function parseLogContent(rawText, filename = "log.ips") {
   // Quét cả danh sách kexts gây dương tính giả nghiêm trọng vì AppleBaseband, AppleBCMWLAN,
   // AppleSEPManager, AppleMobileDispH nằm trong danh sách kext của MỌI máy.
   const knownDiagnostic = ['109', '309', '115', '298', '140', '145', '288', '313'].includes(record.bugType);
-  const kernel = !crash && !knownDiagnostic &&
+  const kernel = !crash && !knownDiagnostic && !analyticsContainer &&
     (record.bugType === '210' || hasPanicMessage || /panic[-+]/i.test(filename));
   let cleanPanicText = kernel && body && !hasPanicMessage ? '' : record.panicString;
   const kextListIdx = cleanPanicText.search(/\n\s*(?:com\.apple\.driver|Kernel Extensions in backtrace:|last started kext|loaded kexts:)/i);
@@ -523,6 +540,8 @@ function parseLogContent(rawText, filename = "log.ips") {
   // FileClassifier
   if (crash) {
     record.logType = "app_crash";
+  } else if (analyticsContainer) {
+    record.logType = "analytics_aggregate";
   } else if (kernel) {
     record.logType = "kernel_panic";
   } else if (record.bugType === "115" || filename.includes("ResetCounter") || /rst wdog/i.test(text)) {
@@ -564,6 +583,15 @@ function parseLogContent(rawText, filename = "log.ips") {
   // the explanation without inferring that the process was necessarily killed.
   const appResource = crash?.exceptionType === 'EXC_RESOURCE';
   applyRules(record, text, appResource ? (resourceType || 'resource_unknown') : record.logType);
+  if (record.logType === 'jetsam') {
+    const event = parseJetsamReason(body);
+    if (event) {
+      record.jetsamReason = event.reason;
+      record.processName = event.process;
+      record.suspectedComponent = t('jetsam.reason.' + event.reason);
+      if (event.process) record.title += ' · ' + event.process;
+    }
+  }
   if (crash) {
     const app = crash.name || crash.procName || '?';
     record.title = appResource ? app + ' · ' + record.title : t('crash.app.title', { app });
@@ -710,7 +738,7 @@ function ruleMatches(text, lower, m) {
 
 function isReportOnly(type) {
   return ['jetsam', 'cpu_resource', 'disk_writes', 'resource_wakeups', 'resource_memory', 'resource_unknown',
-    'stackshot', 'diagnostic_telemetry', 'app_crash'].includes(type);
+    'stackshot', 'diagnostic_telemetry', 'analytics_aggregate', 'app_crash'].includes(type);
 }
 
 // A report type describes an observation, not a confirmed part failure. Use
@@ -779,6 +807,15 @@ const FALLBACK_RULES = {
     advice_en: 'Routine iOS performance diagnostic record, not a panic or crash.',
     advice_zh: 'iOS 常规性能诊断记录，并非死机崩溃。',
     confidence: 'Cao' },
+  analytics_aggregate: { id: 'analytics-aggregate', family: 'Diagnostics', baseSeverity: 'normal',
+    reportOnly: true, subsystemWeight: 0,
+    title: 'Nhật ký tổng hợp Analytics', title_en: 'Aggregated Analytics log', title_zh: 'Analytics 汇总日志',
+    suspected: 'Báo cáo tổng hợp; không xác định hỏng linh kiện',
+    suspected_en: 'Aggregate report; no defective part identified', suspected_zh: '汇总报告；未确认部件故障',
+    advice: 'Các mã trong bảng đếm không phải từng log sự cố. Khi máy tự khởi động lại, đối chiếu tệp panic-full riêng cùng giờ.',
+    advice_en: 'Counters inside the aggregate are not individual incident logs. For a spontaneous restart, compare the separate panic-full report at that time.',
+    advice_zh: '汇总中的计数不是独立故障日志。若设备自行重启，请对照同一时间的单独 panic-full 报告。',
+    confidence: 'Cao', subsystem: 'Analytics' },
   diagnostic_telemetry: { id: 'diagnostic-telemetry', family: 'Diagnostics', baseSeverity: 'normal',
     subsystemWeight: 0, escalateAt: 10, windowHours: 24,
     title: 'Log chẩn đoán đo từ xa hệ thống',
@@ -829,7 +866,7 @@ function applyRules(record, text, reportType = record.logType) {
       if (reportType === 'cpu_resource' && r.id !== 'cpu-resource') continue;
       if (reportType === 'disk_writes' && r.id !== 'disk-writes') continue;
       if (reportType === 'app_crash' && !['panicanalyzer-crash', 'generic-app-crash', 'springboard-crash'].includes(r.id)) continue;
-      if (['stackshot', 'diagnostic_telemetry', 'resource_wakeups', 'resource_memory', 'resource_unknown'].includes(reportType)) continue;
+      if (['stackshot', 'diagnostic_telemetry', 'analytics_aggregate', 'resource_wakeups', 'resource_memory', 'resource_unknown'].includes(reportType)) continue;
     } else if (reportType === 'kernel_panic') {
       if (['springboard-crash', 'generic-app-crash', 'cpu-resource', 'disk-writes', 'jetsam-memory'].includes(r.id)) continue;
     }
@@ -851,6 +888,10 @@ function applyRules(record, text, reportType = record.logType) {
   record.confidence = generic && hit.confidence === 'Cao' ? 'Trung bình' : (hit.confidence || 'Trung bình');
 
   // Làm giàu: cảm biến SMC
+  if (hit.reportOnly === true) {
+    record.missingSensors = [];
+    record.i2cEvents = [];
+  }
   if (record.missingSensors.length) {
     const s = record.missingSensors[0];
     const info = (ruleDatabases.sensor_database || {})[s];
@@ -920,6 +961,8 @@ function applyRules(record, text, reportType = record.logType) {
 // 3. SignatureEngine + SeverityEngine
 // ---------------------------------------------------------------------------
 function computeSignature(rec) {
+  if (rec.rule?.reportOnly === true) return `Report::${rec.ruleId}::${rec.product || 'unknown'}`;
+  if (rec.logType === 'jetsam' && rec.jetsamReason) return `Jetsam::${rec.jetsamReason}::${rec.processName || 'unknown'}`;
   if (rec.missingSensors.length) {
     return 'SMC::' + rec.missingSensors.slice().sort().join(',');
   }
@@ -959,6 +1002,7 @@ function countInWindow(records, hours) {
 // severityScore = signatureWeight + recurrenceWeight + subsystemWeight + modelSpecificWeight
 function computeSeverity(group) {
   const rule = group.rule || {};
+  if (rule.reportOnly === true) { group.score = 0; return 'normal'; }
   const base = TIER_ORDER[group.baseSeverity] || 0;
   let score = base * 2;
   score += rule.subsystemWeight || 0;
@@ -970,6 +1014,19 @@ function computeSeverity(group) {
   if (score >= 5) return 'critical';
   if (score >= 2) return 'warning';
   return 'normal';
+}
+
+function uniqueDiagnosticRecords(records) {
+  const seenIncidents = new Set(), seenContent = new Set();
+  return records.filter(rec => {
+    const id = rec.incidentId;
+    const incident = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)
+      ? `${rec.bugType}::${id.toLowerCase()}` : '';
+    if ((incident && seenIncidents.has(incident)) || (rec.rawText && seenContent.has(rec.rawText))) return false;
+    if (incident) seenIncidents.add(incident);
+    if (rec.rawText) seenContent.add(rec.rawText);
+    return true;
+  });
 }
 
 function groupDiagnosticRecords(records) {
@@ -1025,6 +1082,7 @@ function parseAndIngestLogs(rawLogsArray) {
     }
   });
 
+  diagnosticRecords = uniqueDiagnosticRecords(diagnosticRecords);
   incidentGroups = groupDiagnosticRecords(diagnosticRecords);
   renderPartsHistory();
   updateDashboardStats();
