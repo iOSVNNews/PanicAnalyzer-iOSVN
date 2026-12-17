@@ -44,7 +44,7 @@ assert.equal(crash.appCrash.name, 'Zalo');
 assert.equal(crash.appCrash.bundleID, 'vn.com.vng.zingalo');
 assert.equal(crash.appCrash.firstParty, false);
 assert.equal(crash.appCrash.crashedIn, 'libobjc.A.dylib · objc_msgSend');
-assert.equal(crash.ruleId, 'generic-app-crash');
+assert.equal(crash.ruleId, 'app-crash-invalid-address');
 assert.equal(crash.severity, 'normal');
 assert.ok(crash.title.includes('Zalo'));
 assert.ok(crash.timestampMs > 0);
@@ -88,4 +88,39 @@ assert.equal(panic.appCrash, undefined);
 // Jetsam (298) is not a crash.
 assert.notEqual(parse(JSON.stringify({ bug_type: '298' }) + '\n{"largestProcess":"Safari"}', 'JetsamEvent.ips').logType, 'app_crash');
 
-console.log('App crash reports: bug_type 309/109 parsed as app crashes — passed');
+const withCrash = body => parse(JSON.stringify({bug_type:309, name:'Fixture'}) + '\n' + JSON.stringify(body));
+const signatures = new Set();
+const expected = [
+  ['dyld-architecture', {termination:{namespace:'DYLD', indicator:'Library not loaded: Demo; incompatible architecture'}}],
+  ['dyld-missing', {termination:{namespace:'DYLD', reasons:['Library not loaded: @rpath/Demo.framework/Demo']}}],
+  ['dyld-other', {termination:{namespace:'DYLD', indicator:'Other linker failure'}}],
+  ['privacy-purpose', {termination:{namespace:'TCC', details:['Accessed privacy-sensitive data without a usage description']}}],
+  ['code-signature', {termination:{namespace:'CODESIGNING', indicator:'Invalid page'}}],
+  ['watchdog', {termination:{namespace:'FRONTBOARD', code:0x8badf00d}}],
+  ['background-lock', {termination:{namespace:'RUNNINGBOARD', code:'0xdead10cc'}}],
+  ['thermal', {termination:{namespace:'SPRINGBOARD', code:0xc00010ff}}],
+  ['guard-fd', {exception:{type:'EXC_GUARD', subtype:'GUARD_TYPE_FD'}}],
+  ['invalid-address', {exception:{type:'EXC_BAD_ACCESS',subtype:'KERN_INVALID_ADDRESS at 0x10'}}],
+  ['memory-protection', {exception:{type:'EXC_BAD_ACCESS',subtype:'KERN_PROTECTION_FAILURE at 0x10'}}],
+  ['memory-unavailable', {exception:{type:'EXC_BAD_ACCESS',subtype:'KERN_MEMORY_ERROR at 0x10'}}],
+  ['memory-alignment', {exception:{type:'EXC_BAD_ACCESS',subtype:'EXC_ARM_DA_ALIGN'}}]
+];
+for(const [id,input] of expected){
+  const r=withCrash(input);
+  assert.equal(r.ruleId,'app-crash-'+id);
+  assert.equal(r.logType,'app_crash');
+  assert.equal(r.severity,'normal');
+  assert.ok(r.repairAdvice.length>25&&!r.repairAdvice.includes('crash.diagnosis.'));
+  signatures.add(vm.runInContext('computeSignature',context)(r));
+}
+assert.equal(signatures.size,expected.length,'Distinct causes of the same app must not be merged');
+assert.equal(withCrash({termination:{namespace:'SIGNAL',reasons:['Library not loaded: test']}}).ruleId,'generic-app-crash');
+assert.equal(withCrash({termination:{namespace:'SIGNAL',code:0x8badf00d}}).ruleId,'generic-app-crash');
+assert.equal(withCrash({termination:{namespace:'TCC',reasons:['Request denied by user']}}).ruleId,'generic-app-crash');
+assert.equal(withCrash({exception:{type:'EXC_CRASH',subtype:'KERN_PROTECTION_FAILURE'}}).ruleId,'generic-app-crash');
+const oldMissing = parse(['Process: Demo [1234]','Exception Type: EXC_CRASH (SIGABRT)',
+  'Termination Reason: Namespace DYLD, Code 1 Library missing',
+  'Termination Description: DYLD, Library not loaded: Demo'].join('\n'),'Demo.crash');
+assert.equal(oldMissing.ruleId,'app-crash-dyld-missing');
+
+console.log('App crash reports: 13 specific diagnoses, namespace negative cases and legacy reports — passed');
