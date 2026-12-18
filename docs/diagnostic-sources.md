@@ -18,3 +18,8 @@ Giữ log thiết bị nguyên bản ở nơi riêng. Khi thêm luật, lưu ki�
 - [Apple: quyền truy cập dữ liệu nhạy cảm](https://developer.apple.com/documentation/uikit/requesting-access-to-protected-resources): chỉ gắn lỗi thiếu mô tả quyền khi TCC ghi rõ thiếu mô tả; người dùng từ chối quyền không phải cùng lỗi.
 - [Apple: EXC_GUARD](https://developer.apple.com/documentation/xcode/exc_guard) và [truy cập bộ nhớ](https://developer.apple.com/documentation/xcode/investigating-memory-access-crashes): phân biệt vi phạm tài nguyên tệp và các kiểu truy cập bộ nhớ; không suy ra hỏng phần cứng.
 - [Apple: SIGKILL](https://developer.apple.com/documentation/xcode/sigkill) và [watchdog](https://developer.apple.com/documentation/xcode/addressing-watchdog-terminations): giải thích khóa tài nguyên khi chạy nền, nhiệt và app phản hồi quá chậm; phải đối chiếu namespace của báo cáo.
+- [Apple: trường trạng thái của báo cáo .ips](https://developer.apple.com/documentation/xcode/interpreting-the-json-format-of-a-crash-report) và [Exception Note](https://developer.apple.com/documentation/xcode/examining-the-fields-in-a-crash-report): `isNonFatal` cho biết tiến trình không bị dừng; `isSimulated` không phải crash, dù iOS có thể yêu cầu thoát sau đó. Không tính hai loại này vào bộ lọc crash. Nếu đồng thời có dữ liệu kết thúc mâu thuẫn, giữ lại cả hai dấu hiệu và không kết luận app đã crash.
+
+## Xác thực pin
+
+- [Apple: pin iPhone và trạng thái không thể xác minh](https://support.apple.com/vi-vn/103269) và [Lịch sử linh kiện và dịch vụ](https://support.apple.com/vi-vn/102658): một lỗi liên lạc trong dữ liệu xác thực không xác nhận pin không chính hãng. Hiển thị mã lỗi riêng với cờ xác thực và thông tin sê-ri. Chỉ đối chiếu các mục mà Cài đặt cung cấp cho mẫu máy đó.
