@@ -594,7 +594,9 @@ function parseLogContent(rawText, filename = "log.ips") {
   }
   if (crash) {
     const app = crash.name || crash.procName || '?';
-    record.title = appResource ? app + ' · ' + record.title : t('crash.app.title', { app });
+    const outcome = crashOutcomeText(crash);
+    record.title = appResource ? app + ' · ' + record.title + ' · ' + outcome
+      : crash.outcome === 'terminated' ? t('crash.app.title', { app }) : app + ' · ' + outcome;
     if (!appResource && crash.diagnosis && record.ruleId === 'generic-app-crash') {
       const key = 'crash.diagnosis.' + crash.diagnosis;
       record.ruleId = 'app-crash-' + crash.diagnosis;
@@ -607,6 +609,10 @@ function parseLogContent(rawText, filename = "log.ips") {
     if (crash.firstParty === true && record.ruleId === 'generic-app-crash') {
       record.suspectedComponent = t('crash.app.appleSuspect', { app: crash.name || crash.procName });
     }
+  }
+  if (crash && crash.outcome !== 'terminated') {
+    record.rule = { ...record.rule, reportOnly: true };
+    record.baseSeverity = record.severity = 'normal';
   }
   markOwnCrash(record, head, body);
   return record;
@@ -634,6 +640,7 @@ function extractAppCrash(head, body, rawText, bugType, filename) {
   if (!isCrash) return null;
   const info = { name: '', bundleID: '', version: '', procName: '', exceptionType: '', signal: '',
     subtype: '', termination: '', terminationNamespace: '', terminationKey: '', reasons: '', crashedIn: '', firstParty: null, time: '' };
+  let nonFatal = false, simulated = false, hasTermination = false;
   if (head) {
     info.name = String(head.app_name || head.name || '');
     info.bundleID = String(head.bundleID || '');
@@ -652,10 +659,18 @@ function extractAppCrash(head, body, rawText, bugType, filename) {
     info.exceptionType = String(ex.type || '');
     info.signal = String(ex.signal || '');
     info.subtype = String(ex.subtype || '');
+    // Apple describes true Boolean flags; also accept the exact JSON string.
+    const affirmative = value => value === true || value === 'true';
+    nonFatal = affirmative(body.isNonFatal);
+    simulated = affirmative(body.isSimulated);
     const term = body.termination || {};
+    const codeValue = typeof term.code === 'number' || (typeof term.code === 'string' &&
+      /^(?:[0-9]+|0x[0-9a-f]+)$/i.test(term.code)) ? Number(term.code) : 0;
+    hasTermination = typeof term.namespace === 'string' && /^[a-z][a-z0-9_ -]*$/i.test(term.namespace) &&
+      Number.isSafeInteger(codeValue) && codeValue > 0;
     if (term.namespace || term.code !== undefined) {
       info.terminationNamespace = String(term.namespace || '').toUpperCase();
-      const code = term.namespace === 'SIGNAL' ? String(term.code) : hexCode(term.code);
+      const code = term.code == null ? '' : info.terminationNamespace === 'SIGNAL' ? String(term.code) : hexCode(term.code);
       info.termination = [term.namespace, code, term.indicator].filter(v => v !== undefined && v !== '').join(' ');
       info.terminationKey = TERMINATION_CODES[hexCode(term.code).replace(/^0x/, '')] || '';
       const values = field => (Array.isArray(field) ? field.slice(0, 3) : [field])
@@ -669,16 +684,23 @@ function extractAppCrash(head, body, rawText, bugType, filename) {
     const image = frame && Array.isArray(body.usedImages) ? body.usedImages[frame.imageIndex] : null;
     if (image && image.name) info.crashedIn = image.name + (frame.symbol ? ` · ${frame.symbol}` : '');
   } else {
-    const line = rx => { const m = rawText.match(rx); return m ? m[1].trim() : ''; };
+    const reportHeader = rawText.slice(0, 20000).split(/^(?:Application Specific (?:Information|Backtrace)|Thread [0-9]+|Triggered by Thread|Last Exception Backtrace|Binary Images)\b/m, 1)[0];
+    const line = rx => { const m = reportHeader.match(rx); return m ? m[1].trim() : ''; };
+    const notes = Array.from(reportHeader.matchAll(/^Exception Note:[ \t]*(NON-FATAL CONDITION|SIMULATED)(?:[ \t]+\(this is not a crash\))?[ \t]*\r?$/gim),
+      match => match[1].toUpperCase());
+    nonFatal = notes.includes('NON-FATAL CONDITION');
+    simulated = notes.includes('SIMULATED');
     info.procName = line(/^Process:\s+([^\[\n]+)/m);
     info.bundleID = line(/^Identifier:\s+(\S+)/m);
     info.version = line(/^Version:\s+(.+)$/m);
     info.time = line(/^Date\/Time:\s+(.+)$/m);
-    const exc = rawText.match(/^Exception Type:\s+(\S+)(?:\s+\((\w+)\))?/m);
+    const exc = reportHeader.match(/^Exception Type:\s+(\S+)(?:\s+\((\w+)\))?/m);
     if (exc) { info.exceptionType = exc[1]; info.signal = exc[2] || ''; }
     info.subtype = line(/^Exception (?:Subtype|Codes):\s+(.+)$/m);
     info.termination = line(/^Termination Reason:\s+(.+)$/m);
     info.terminationNamespace = info.termination.match(/^(?:Namespace[ \t]+)?(DYLD|TCC|CODESIGNING|RUNNINGBOARD|FRONTBOARD|SPRINGBOARD|WATCHDOG)\b/i)?.[1].toUpperCase() || '';
+    const reason = info.termination.match(/^(?:Namespace[ \t]+)?[A-Z][A-Z0-9_ -]*?(?:,[ \t]*Code|[ \t]+)[ \t]*(0x[0-9a-f]+|[0-9]+)(?=[ \t,]|$)/i);
+    hasTermination = !!reason && Number.isSafeInteger(Number(reason[1])) && Number(reason[1]) > 0;
     info.reasons = line(/^Termination Description:[ \t]*(.{1,800})$/m);
     const code = info.termination.match(/0x([0-9a-f]{8})/i);
     info.terminationKey = code ? TERMINATION_CODES[code[1].toLowerCase()] || '' : '';
@@ -686,6 +708,12 @@ function extractAppCrash(head, body, rawText, bugType, filename) {
     if (crashed) info.crashedIn = crashed[1];
   }
   info.name = info.name || info.procName;
+  // Resource diagnostics can carry a signal even when the process continued.
+  const hasFatalSignal = /^EXC_(?:BAD_ACCESS|BAD_INSTRUCTION|ARITHMETIC|BREAKPOINT|CRASH|GUARD|BAD_SYSCALL|SOFTWARE)$/.test(info.exceptionType)
+    && /^(?:SIGSEGV|SIGBUS|SIGILL|SIGFPE|SIGTRAP|SIGABRT|SIGKILL|SIGSYS|SIGPIPE)$/.test(info.signal);
+  info.outcome = (nonFatal || simulated) && (hasTermination || (nonFatal && simulated)) ? 'conflicting'
+    : nonFatal ? 'nonfatal' : simulated ? 'simulated'
+    : hasTermination || hasFatalSignal ? 'terminated' : 'unknown';
   info.diagnosis = appCrashDiagnosis(info);
   if (!info.name && !info.exceptionType && !info.termination) return null;
   return info;
@@ -731,14 +759,17 @@ function crashReason(crash) {
   return parts.join(' · ');
 }
 
+function crashOutcomeText(crash) { return t('crash.outcome.' + crash.outcome); }
+
 function crashSummaryText(crash) {
   const lines = [
-    `App: ${crash.name}${crash.bundleID ? ` (${crash.bundleID})` : ''}${crash.version ? ` ${crash.version}` : ''} crash`,
+    `App: ${crash.name}${crash.bundleID ? ` (${crash.bundleID})` : ''}${crash.version ? ` ${crash.version}` : ''}`,
+    `Outcome: ${crash.outcome}`,
     crash.procName && crash.procName !== crash.name ? `Process: ${crash.procName}` : '',
     crash.exceptionType ? `Exception: ${crash.exceptionType}${crash.signal ? ` (${crash.signal})` : ''}${crash.subtype ? ` ${crash.subtype}` : ''}` : '',
     crash.termination ? `Termination Reason: ${crash.termination}` : '',
     crash.reasons ? `Reasons: ${crash.reasons}` : '',
-    crash.crashedIn ? `Crashed in: ${crash.crashedIn}` : ''
+    crash.crashedIn ? `Reported frame: ${crash.crashedIn}` : ''
   ];
   return lines.filter(Boolean).join('\n');
 }
@@ -752,7 +783,7 @@ function markOwnCrash(record, head, body) {
     body && body.procName, record.processName].map(v => String(v || ''));
   const ours = ids.some(v => v === OWN_BUNDLE_ID || v === OWN_BUNDLE_ID + '.share' || v === 'PanicAnalyzer' || v === 'PanicAnalyzerShare');
   const crashLike = ['109', '309'].includes(String(record.bugType)) || record.logType === 'app_crash';
-  if (!ours || !crashLike) return;
+  if (!ours || !crashLike || record.appCrash?.outcome !== 'terminated') return;
   record.ownCrash = true;
   record.logType = 'app_crash';
   record.ruleId = 'panicanalyzer-crash';
@@ -912,6 +943,7 @@ function applyRules(record, text, reportType = record.logType) {
       if (reportType === 'app_crash' && !['panicanalyzer-crash', 'generic-app-crash', 'springboard-crash'].includes(r.id)) continue;
       if (reportType === 'app_crash' && r.id === 'springboard-crash') {
         const app = record.appCrash;
+        if (app?.outcome !== 'terminated') continue;
         if (!app || ![app.procName, app.name, app.bundleID].some(v => /^(?:SpringBoard|com\.apple\.springboard)$/i.test(v))) continue;
       }
       if (['stackshot', 'diagnostic_telemetry', 'analytics_aggregate', 'resource_wakeups', 'resource_memory', 'resource_unknown'].includes(reportType)) continue;
@@ -1009,6 +1041,9 @@ function applyRules(record, text, reportType = record.logType) {
 // 3. SignatureEngine + SeverityEngine
 // ---------------------------------------------------------------------------
 function computeSignature(rec) {
+  if (rec.appCrash) {
+    return `AppCrash::${rec.processName || 'unknown'}::${rec.exceptionType || ''}::${rec.ruleId}::${rec.appCrash.outcome}`;
+  }
   if (rec.rule?.reportOnly === true) return `Report::${rec.ruleId}::${rec.product || 'unknown'}`;
   if (rec.logType === 'jetsam' && rec.jetsamReason) return `Jetsam::${rec.jetsamReason}::${rec.processName || 'unknown'}`;
   if (rec.missingSensors.length) {
@@ -1019,8 +1054,7 @@ function computeSignature(rec) {
     return `I2C::${e.bus}::${e.address || 'noaddr'}::${e.error}`;
   }
   if (rec.logType === 'app_crash') {
-    const limit = rec.exceptionType === 'EXC_RESOURCE' || rec.appCrash?.diagnosis ? '::' + rec.ruleId : '';
-    return `AppCrash::${rec.processName || 'unknown'}::${rec.exceptionType || ''}` + limit;
+    return `AppCrash::${rec.processName || 'unknown'}::${rec.exceptionType || ''}`;
   }
   // Log không phải kernel panic (nhiệt, SpringBoard, watchdog…): phần đầu file
   // chứa id/giờ/đếm riêng từng lần nên không dùng làm chữ ký, gom theo luật.
@@ -1189,7 +1223,7 @@ function trackPartChanges(report) {
   writeStore(PARTS_BASELINE_KEY, baseline);
 }
 
-// Thông báo iOS: "Phát hiện linh kiện đã thay" kèm danh sách.
+// Thông báo iOS về linh kiện cần kiểm tra, chưa mặc định là đã thay.
 function notifyReplacedParts(alerts) {
   const list = alerts.map(item => `${t('parts.part.' + item.part)}: ${t('parts.status.' + item.status)}`).join(' · ');
   const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBridge;
@@ -1245,8 +1279,6 @@ function renderHardwareReport(host, paragraph) {
     }
   }
   if (PartsHistory.cameraModules(hardwareReport).length) paragraph(t('parts.cam.caution'), 'parts-note');
-  const authError = hardwarePartSignals.find(f => f.part === 'battery' && f.reason === 'chip');
-  if (authError) paragraph(t('parts.hw.batteryAuthError', { n: authError.code || '?' }), 'parts-note parts-error');
   const clue = PartsHistory.capacityClue(battery);
   if (clue) paragraph(t('parts.hw.capacityClue', { p: clue.percent, c: clue.cycles }), 'parts-note parts-error');
   if (Array.isArray(hardwareReport.errors) && hardwareReport.errors.length) {
@@ -1286,9 +1318,6 @@ function overviewText(item) {
   if (item.status === 'serial_mismatch' && camera && camera.factory && camera.current) {
     text = t('parts.cam.mismatch', { f: camera.factory, c: camera.current });
   }
-  if (item.status === 'nongenuine' && item.reason === 'chip') {
-    return t('parts.hw.batteryChipNoAnswer', { n: item.code || '?' });
-  }
   if (item.status === 'serial_match' && item.part === 'display') text += ` · ${PartsHistory.displaySerial(hardwareReport)}`;
   if (item.status === 'replaced') {
     const sys = (hardwareReport.syscfg || []).find(entry => entry && entry.part === item.part) || {};
@@ -1316,6 +1345,12 @@ function cameraFacts(part) {
 
 function batteryFacts(battery) {
   const facts = [];
+  const errors = PartsHistory.batteryAuthErrors(battery);
+  if (errors.length) {
+    const labels = { commError: 'CommunicationError', coprocError: 'CoProcError' };
+    const codes = errors.map(({ field, code }) => labels[field] + ' ' + code).join(' / ');
+    facts.push(t('parts.hw.batteryAuthError', { n: codes }));
+  }
   if (Number.isFinite(battery.settingsHealthPercent)) facts.push(t('parts.hw.health', { n: battery.settingsHealthPercent }));
   else if (Number.isFinite(battery.healthPercent)) facts.push(t('parts.hw.healthMeasured', { n: battery.healthPercent }));
   if (Number.isFinite(battery.cycleCount)) facts.push(t('parts.hw.cycles', { n: battery.cycleCount }));
@@ -1470,7 +1505,7 @@ function renderIncidentList() {
     if (currentFilter === 'normal' && g.severity !== 'normal') return false;
     if (currentFilter === 'i2c' && g.family !== 'I2C') return false;
     if (currentFilter === 'smc' && g.family !== 'SMC') return false;
-    if (currentFilter === 'apps' && !(g.latestRecord && g.latestRecord.appCrash)) return false;
+    if (currentFilter === 'apps' && g.latestRecord?.appCrash?.outcome !== 'terminated') return false;
     if (currentFilter === 'panics' && !(g.latestRecord && g.latestRecord.logType === 'kernel_panic')) return false;
 
     // Search Query
@@ -1678,9 +1713,10 @@ function appCrashHtml(crash) {
           ${row('Bundle ID', crash.bundleID)}
           ${row(t('crash.version'), crash.version)}
           ${row(t('crash.time'), crash.time)}
+          ${row(t('crash.outcomeLabel'), crashOutcomeText(crash))}
           ${row(t('crash.reason'), crashReason(crash))}
           ${row('Termination', crash.termination)}
-          ${row(t('crash.crashedIn'), crash.crashedIn)}
+          ${row(t(crash.outcome === 'terminated' ? 'crash.crashedIn' : 'crash.reportedFrame'), crash.crashedIn)}
         </div>
       </div>`;
 }
@@ -1715,6 +1751,8 @@ function logReportText(g) {
   report += ` - ${t('r.conf')}: ${confLabel(g.confidence)}\n`;
   report += ` - ${t('r.freq')}: ${t('r.times', { n: g.count })}\n`;
   report += ` - ${t('r.latest')}: ${formatLogTime(rec.timestampMs)}\n`;
+  if (rec.appCrash) report += ` - ${t('crash.outcomeLabel')}: ${crashOutcomeText(rec.appCrash)}\n`
+    + ` - ${t('crash.reason')} ${crashReason(rec.appCrash)}\n`;
   const times = sortedOccurrences(g).filter(r => r.timestampMs).slice(0, 20)
     .map(r => `   • ${formatLogTime(r.timestampMs)}`).join('\n');
   if (times) report += ` - ${t('r.allTimes')}:\n${times}\n`;
@@ -2175,7 +2213,8 @@ function allDataText() {
     text += `\n• [${t('sev.' + g.severity)}] ${g.title}\n`
       + `  ${t('r.suspect')}: ${g.suspectedComponent} · ${t('r.conf')}: ${confLabel(g.confidence)} · ${t('r.times', { n: g.count })}\n`
       + `  ${t('r.latest')}: ${formatLogTime(rec.timestampMs)} · ${rec.filename || ''}\n`;
-    if (rec.appCrash) text += `  ${t('crash.reason')} ${crashReason(rec.appCrash)}\n`;
+    if (rec.appCrash) text += `  ${t('crash.outcomeLabel')}: ${crashOutcomeText(rec.appCrash)}\n`
+      + `  ${t('crash.reason')} ${crashReason(rec.appCrash)}\n`;
   }
   const crashes = Array.isArray(window.__APP_CRASHES__) ? window.__APP_CRASHES__ : [];
   if (crashes.length) text += `\n=== ${t('export.ownCrashes')} ===\n` + appCrashReport(crashes);

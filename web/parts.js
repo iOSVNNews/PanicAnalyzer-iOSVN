@@ -248,6 +248,15 @@ const PartsHistory = (() => {
     return { factory, current, match: sameSerial(factory, current) || sameSerial(factory, panelId) };
   }
 
+  function batteryAuthErrors(battery) {
+    const auth = (battery && battery.auth) || {};
+    return ['commError', 'coprocError'].flatMap(field => {
+      const raw = auth[field];
+      const code = typeof raw === 'number' || (typeof raw === 'string' && /^-?\d+$/.test(raw)) ? Number(raw) : 0;
+      return Number.isSafeInteger(code) && code !== 0 ? [{ field, code }] : [];
+    });
+  }
+
   function fromHardware(report) {
     const findings = [];
     if (!report || typeof report !== 'object') return findings;
@@ -267,25 +276,14 @@ const PartsHistory = (() => {
     // Cờ "auth-passed" tìm thấy trên node của linh kiện khác (dò theo thuộc
     // tính, không theo tên node): pin, camera, Face ID…
     for (const flag of Array.isArray(report.parts) ? report.parts : []) {
-      if (!flag || typeof flag.authPassed !== 'boolean' || !flag.part) continue;
+      if (!flag || typeof flag.authPassed !== 'boolean' || !flag.part || flag.part === 'battery') continue;
       if (findings.some(f => f.part === flag.part)) continue;
       findings.push({ part: flag.part, status: flag.authPassed ? 'genuine' : 'authfail',
         source: 'hardware', path: String(flag.path || '') });
     }
-    // Driver xác thực pin AppleBatteryAuth (mã nguồn PowerManagement của Apple):
-    // cờ "…Pass" sau bước thách-đáp là kết luận; "CommunicationError" /
-    // "CoProcError" nghĩa là chip xác thực trong pin không phản hồi hoặc báo lỗi
-    // — đúng chỗ pin thiếu chip xác thực của Apple bị loại.
-    const battery = report.battery || {};
-    const auth = battery.auth || {};
-    const serial = battery.serial || '';
-    if (typeof auth.passed === 'boolean' && !findings.some(f => f.part === 'battery')) {
-      findings.push({ part: 'battery', status: auth.passed ? 'genuine' : 'authfail',
-        source: 'hardware', serial });
-    }
     // Face ID, Touch ID, camera, loa, cảm ứng: cờ pass trên driver của linh kiện.
     for (const item of Array.isArray(report.components) ? report.components : []) {
-      if (!item || typeof item.authPassed !== 'boolean' || !item.part) continue;
+      if (!item || typeof item.authPassed !== 'boolean' || !item.part || item.part === 'battery') continue;
       if (findings.some(f => f.part === item.part)) continue;
       findings.push({ part: item.part, status: item.authPassed ? 'genuine' : 'authfail',
         source: 'hardware', path: String(item.path || '') });
@@ -316,17 +314,27 @@ const PartsHistory = (() => {
     for (const item of cameraValidation(report)) {
       if (item.status) findings.push({ part: item.part, status: item.status, source: 'hardware', value: item.value });
     }
-    const flags = battery.authFlags || {};
-    const values = Object.values(flags).filter(v => v === 0 || v === 1);
-    if (values.length && !findings.some(f => f.part === 'battery')) {
-      findings.push({ part: 'battery', status: values.every(v => v === 1) ? 'genuine' : 'authfail',
-        source: 'hardware', serial });
+    // Read authentication results separately from transport errors and serials.
+    // Contradictory explicit pass/fail flags do not establish authenticity.
+    const battery = report.battery || {};
+    const auth = battery.auth || {};
+    const results = new Set();
+    if (typeof auth.passed === 'boolean') results.add(auth.passed);
+    for (const source of [report.parts, report.components]) {
+      for (const item of Array.isArray(source) ? source : []) {
+        if (item?.part === 'battery' && typeof item.authPassed === 'boolean') results.add(item.authPassed);
+      }
     }
-    // Chip xác thực trong pin không phản hồi: pin chính hãng luôn có chip này,
-    // nên kết luận là pin không chính hãng.
-    if ((auth.commError || auth.coprocError) && !findings.some(f => f.part === 'battery')) {
-      findings.push({ part: 'battery', status: 'nongenuine', reason: 'chip', source: 'hardware', serial,
-        code: Number(auth.commError || auth.coprocError) || 0 });
+    for (const value of Object.values(battery.authFlags || {})) {
+      if (value === 0 || value === 1) results.add(value === 1);
+    }
+    const errors = batteryAuthErrors(battery);
+    if (results.size > 1) {
+      findings.push({ part: 'battery', status: 'auth_conflict', source: 'hardware' });
+    } else if (results.size === 1) {
+      findings.push({ part: 'battery', status: results.has(true) ? 'genuine' : 'authfail', source: 'hardware' });
+    } else if (errors.length) {
+      findings.push({ part: 'battery', status: 'auth_error', source: 'hardware' });
     }
     if (capacityClue(report.battery)) {
       findings.push({ part: 'battery', status: 'capacity_anomaly', source: 'hardware' });
@@ -369,7 +377,7 @@ const PartsHistory = (() => {
 
   // ---- Tổng quan toàn bộ linh kiện + phát hiện thay thế ----------------------
   // Trạng thái cần báo cho người dùng (thông báo iOS + băng cảnh báo).
-  const ALERT = new Set(['authfail', 'nongenuine', 'replaced', 'unavailable', 'auth_error', 'changed', 'validation_fail',
+  const ALERT = new Set(['authfail', 'nongenuine', 'replaced', 'unavailable', 'auth_error', 'auth_conflict', 'changed', 'validation_fail',
     'serial_mismatch', 'projector_fault',
     'unknown', 'serial_mismatch', 'used', 'finish_repair', 'unverified']);
   const isAlert = status => ALERT.has(status);
@@ -452,7 +460,7 @@ const PartsHistory = (() => {
   }
 
   return { fromLogs, fromHardware, cableClues, assessScan, authSupport, capacityClue, mergeHardwareReport,
-    isAlert, expectedParts, partIdentities, changedParts, partsOverview, sameSerial, cameraModules, cameraCheck,
+    isAlert, expectedParts, partIdentities, changedParts, partsOverview, sameSerial, cameraModules, cameraCheck, batteryAuthErrors,
     cameraValidation, batteryTrustedOff, displaySerial, displaySerialCheck, romeoStatus, CAMERA_PART };
 })();
 
