@@ -122,9 +122,9 @@ assert.equal(r.status.display, 'authfail');
 r = render('iPhone11,2', { display: { panelId: 'C0K123456789ABCDE+XYZ' }, battery: { cycleCount: 900, auth: { driver: true, commError: 3 } } });
 assert.equal(r.status.display, 'no_flag');
 assert.ok(r.rows.some(row => row.includes('Apple không xác thực màn hình') && row.includes('C0K123456789ABCDE')), r.rows.join('\n'));
-// Battery auth chip does not answer → not genuine.
-assert.equal(r.status.battery, 'nongenuine');
-assert.ok(r.rows.some(row => row.includes('Không chính hãng') && row.includes('không phản hồi (mã 3)')), r.rows.join('\n'));
+// A communication error leaves the battery unverified.
+assert.equal(r.status.battery, 'auth_error');
+assert.ok(r.rows.some(row => row.includes('Chưa xác minh được pin')), r.rows.join('\n'));
 // Same XS on the TrollStore build: panel serial vs the factory LCM#.
 r = render('iPhone11,2', { display: { panelId: 'C0K123456789ABCDE+XYZ' },
   syscfg: [{ part: 'display', key: 'LCM#', factory: 'C0K123456789ABCDE' }] }, true);
@@ -233,11 +233,11 @@ const xsMax = {
   const overview = vm.runInContext('PartsHistory', page.context).partsOverview(xsMax, [], 'iPhone11,6', []);
   const status = Object.fromEntries(overview.map(item => [item.part, item.status]));
   assert.equal(status.face_id, 'working');
-  assert.equal(status.battery, 'nongenuine');
+  assert.equal(status.battery, 'auth_error');
   const exported = vm.runInContext('partsExportText', page.context)();
   assert.ok(exported.includes('Máy chiếu điểm (iOS kiểm tra): Valid'), exported.slice(0, 900));
   assert.ok(exported.includes('dung lượng đo 104.8% sau 472 chu kỳ'), exported.slice(0, 900));
-  assert.ok(exported.includes('không phản hồi (mã 16)'), exported.slice(0, 900));
+  assert.ok(exported.includes('CommunicationError 16 / CoProcError 16'), exported.slice(0, 900));
 }
 {
   const broken = JSON.parse(JSON.stringify(xsMax));
@@ -248,3 +248,20 @@ const xsMax = {
 }
 
 console.log('Parts tab: iPhone XS, XS Max, SE 2, 11, 14 Pro Max, 17 Pro Max; .txt export; send to iOSVN — passed');
+
+for (const [lang, assessment, warning] of [
+  ['vi', 'Chưa xác minh được pin', 'Linh kiện cần kiểm tra'],
+  ['en', 'Battery could not be verified', 'Parts to check'],
+  ['zh', '无法验证电池', '需要检查的部件']
+]) {
+  const page = load('iPhone11,6', false);
+  vm.runInContext('setLang', page.context)(lang);
+  page.context.onNativeHardwareReport({ battery: { auth: { coprocError: 7 } } });
+  assert.ok(page.host.children.map(text).some(row => row.includes(assessment)));
+  const exported = vm.runInContext('partsExportText', page.context)();
+  assert.ok(exported.includes(assessment) && exported.includes('CoProcError 7'));
+  const alert = page.posted.find(m => m.action === 'notifyParts');
+  assert.ok(alert && alert.title === warning && alert.body.includes(assessment));
+  assert.doesNotMatch([exported, alert.title, alert.body].join('\n'), /Không chính hãng|not genuine|non-genuine|非正品|非原装/i);
+}
+console.log('Battery verification states agree in UI, export and notification: VI, EN, ZH — passed');

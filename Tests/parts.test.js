@@ -88,16 +88,30 @@ const scanned = PartsHistory.fromHardware({
   battery: { authFlags: { authenticated: 1 } }
 });
 assert.deepEqual(scanned.map(({ part, status }) => [part, status]),
-  [['display', 'genuine'], ['battery', 'authfail'], ['rear_camera', 'genuine']]);
+  [['display', 'genuine'], ['rear_camera', 'genuine'], ['battery', 'auth_conflict']]);
 assert.equal(PartsHistory.assessScan(10, [], [], scanned), 'found');
 
 // Driver AppleBatteryAuth: cờ Pass là kết luận; lỗi chip xác thực là dấu hiệu riêng.
 const trusted = PartsHistory.fromHardware({ battery: { auth: { driver: true, passed: false, commError: 2 } } });
 assert.deepEqual(trusted.map(({ part, status }) => [part, status]), [['battery', 'authfail']]);
 const trustedOk = PartsHistory.fromHardware({ battery: { auth: { passed: true }, authFlags: { authenticated: 0 } } });
-assert.deepEqual(trustedOk.map(({ status }) => status), ['genuine']);
+assert.deepEqual(trustedOk.map(({ status }) => status), ['auth_conflict']);
 const chipError = PartsHistory.fromHardware({ battery: { serial: 'F8Y', auth: { driver: true, commError: 2 } } });
-assert.deepEqual(chipError.map(({ part, status, code }) => [part, status, code]), [['battery', 'nongenuine', 2]]);
+assert.deepEqual(chipError.map(({ part, status }) => [part, status]), [['battery', 'auth_error']]);
+const authErrorMatrix = { battery: { auth: { commError: '7', coprocError: -16 } } };
+assert.deepEqual(PartsHistory.batteryAuthErrors(authErrorMatrix.battery), [
+  { field: 'commError', code: 7 }, { field: 'coprocError', code: -16 }
+]);
+assert.deepEqual(PartsHistory.batteryAuthErrors({ auth: { commError: '0', coprocError: true } }), []);
+assert.equal(PartsHistory.partsOverview({ battery: { auth: { coprocError: 20 } } }, [], 'iPhone11,6', [])
+  .find(row => row.part === 'battery').status, 'auth_error');
+for (const flag of [true, false]) {
+  assert.equal(PartsHistory.partsOverview({ battery: { auth: { passed: flag, commError: 2 } } }, [], 'iPhone11,6', [])
+    .find(row => row.part === 'battery').status, flag ? 'genuine' : 'authfail');
+}
+assert.equal(PartsHistory.partsOverview({ ...authErrorMatrix, syscfg: [
+  { part: 'battery', match: false, factory: 'FIXTURE-A', current: 'FIXTURE-B' }
+] }, [], 'iPhone11,6', []).find(row => row.part === 'battery').status, 'replaced');
 assert.equal(PartsHistory.assessScan(0, [], [], chipError), 'found');
 assert.deepEqual(PartsHistory.fromHardware({ battery: { auth: { driver: true } } }), []);
 
