@@ -124,3 +124,52 @@ const oldMissing = parse(['Process: Demo [1234]','Exception Type: EXC_CRASH (SIG
 assert.equal(oldMissing.ruleId,'app-crash-dyld-missing');
 
 console.log('App crash reports: 13 specific diagnoses, namespace negative cases and legacy reports — passed');
+
+const resource = { exception: { type: 'EXC_RESOURCE', subtype: 'WAKEUPS', signal: 'SIGKILL' } };
+const warning = withCrash({ ...resource, isNonFatal: true, termination: { namespace: 'SIGNAL', code: 0 } });
+const warningString = withCrash({ ...resource, isNonFatal: 'true' });
+const simulated = withCrash({ ...resource, isSimulated: 'true' });
+const incomplete = withCrash({ ...resource, isNonFatal: false, isSimulated: 'false' });
+const unmarked = withCrash(resource);
+const conflict = withCrash({ ...resource, isNonFatal: true, termination: { namespace: 'FRONTBOARD', code: 0x8badf00d } });
+const killed = withCrash({ ...resource, termination: { namespace: 'SIGNAL', code: 9 } });
+
+for (const [r, outcome] of [[warning, 'nonfatal'], [warningString, 'nonfatal'], [simulated, 'simulated'],
+  [incomplete, 'unknown'], [unmarked, 'unknown'], [conflict, 'conflicting'], [killed, 'terminated'],
+  [watchdog, 'terminated'], [crash, 'terminated'], [legacy, 'terminated']]) {
+  assert.equal(r.appCrash.outcome, outcome, r.panicString);
+  assert.match(r.panicString, new RegExp('Outcome: ' + outcome));
+  assert.doesNotMatch(r.panicString, /^App: .* crash$/m);
+}
+assert.equal(warning.ruleId, 'resource-wakeups');
+assert.equal(withCrash({ ...resource, isNonFatal: 1, isSimulated: 'FALSE' }).appCrash.outcome, 'unknown');
+assert.equal(withCrash({ ...resource, isNonFatal: true, isSimulated: true }).appCrash.outcome, 'conflicting');
+
+const legacyResource = note => parse(['Process: Demo [1234]', 'Exception Type: EXC_RESOURCE (SIGKILL)',
+  'Exception Subtype: WAKEUPS', ...note].join('\r\n'), 'Demo.crash');
+assert.equal(legacyResource(['Exception Note: NON-FATAL CONDITION (this is NOT a crash)']).appCrash.outcome, 'nonfatal');
+assert.equal(legacyResource(['Exception Note: SIMULATED']).appCrash.outcome, 'simulated');
+assert.equal(legacyResource(['Other Note: NON-FATAL CONDITION']).appCrash.outcome, 'unknown');
+assert.equal(legacyResource(['Application Specific Information:', 'Exception Note: NON-FATAL CONDITION']).appCrash.outcome, 'unknown');
+assert.equal(legacyResource(['Termination Reason: Namespace FRONTBOARD, Code 0x8badf00d']).appCrash.outcome, 'terminated');
+const ownWarning = parse(JSON.stringify({ app_name: 'PanicAnalyzer', bug_type: '309' }) + '\n'
+  + JSON.stringify({ ...resource, isNonFatal: true }), 'PanicAnalyzer.ips');
+assert.equal(ownWarning.ownCrash, undefined);
+assert.equal(ownWarning.ruleId, 'resource-wakeups');
+
+const fakeList = {}, fakeCount = {};
+context.document.getElementById = id => ({ incidentList: fakeList, resultsCountBadge: fakeCount }[id] || null);
+context.reportSample = [warning, warningString, simulated, incomplete, conflict, killed, watchdog];
+vm.runInContext('diagnosticRecords = reportSample; incidentGroups = groupDiagnosticRecords(reportSample); renderIncidentList()', context);
+assert.equal(fakeCount.innerText, '6 nhóm', 'Each outcome keeps its own group; two warnings merge');
+assert.match(fakeList.innerHTML, /iOS không dừng ứng dụng/);
+assert.match(fakeList.innerHTML, /WAKEUPS/);
+vm.runInContext("currentFilter = 'apps'; renderIncidentList()", context);
+assert.equal(fakeCount.innerText, '2 nhóm', 'Crash filter only counts evidenced terminations');
+assert.doesNotMatch(fakeList.innerHTML, /iOS không dừng ứng dụng|Báo cáo mô phỏng|không nhất quán/);
+const group = vm.runInContext("incidentGroups.find(g => g.latestRecord.appCrash.outcome === 'nonfatal')", context);
+assert.match(context.appCrashHtml(warning.appCrash), /iOS không dừng ứng dụng/);
+assert.match(context.logReportText(group), /Kết quả: iOS không dừng ứng dụng/);
+assert.match(context.allDataText(), /Kết quả: Báo cáo mô phỏng, không phải crash/);
+assert.equal(context.groupDiagnosticRecords(Array(20).fill(warning))[0].severity, 'normal');
+console.log('App report outcomes: structured and legacy markers, grouping, crash filter and both exports — passed');
